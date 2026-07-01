@@ -2,7 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { looksLikeDiff, renderDiff, diffStats, formatDiffStat, computeLineDiff } from "../src/ui/diff.ts";
+import { looksLikeDiff, renderDiff, diffStats, formatDiffStat, computeLineDiff, formatFileDiff, renderFileDiff } from "../src/ui/diff.ts";
 import { makeTheme } from "../src/ui/theme.ts";
 import { stripAnsi } from "../src/ui/width.ts";
 
@@ -18,15 +18,28 @@ test("diffStats: counts +/- content lines, ignores +++/--- headers", () => {
   assert.deepEqual(diffStats("no diff here"), { added: 0, removed: 0 });
 });
 
-test("computeLineDiff: @@ header + changed lines; detected + counted; empty when unchanged", () => {
-  const d = computeLineDiff("hellow sachin", "hellow ram", "f.txt");
-  assert.match(d, /^@@ f\.txt @@/);
-  assert.match(d, /-hellow sachin/);
-  assert.match(d, /\+hellow ram/);
-  assert.equal(looksLikeDiff(d), true); // 1-line change still recognized (via @@ header)
-  assert.deepEqual(diffStats(d), { added: 1, removed: 1 });
-  assert.equal(computeLineDiff("same", "same", "f"), ""); // unchanged → empty
-  assert.match(computeLineDiff("", "a\nb", "new.txt"), /\+a\n\+b/); // new file → all additions
+test("computeLineDiff: LCS struct with counts, line numbers, context; new file = all adds", () => {
+  const d = computeLineDiff("a\nb\nc", "a\nB\nc"); // change the middle line
+  assert.equal(d.added, 1);
+  assert.equal(d.removed, 1);
+  assert.ok(d.lines.some((l) => l.tag === "-" && l.text === "b" && l.oldNo === 2)); // removed keeps old line no
+  assert.ok(d.lines.some((l) => l.tag === "+" && l.text === "B" && l.newNo === 2)); // added keeps new line no
+  assert.ok(d.lines.some((l) => l.tag === " " && l.text === "a")); // context line kept
+  const same = computeLineDiff("x\ny", "x\ny");
+  assert.deepEqual([same.added, same.removed], [0, 0]);
+  const created = computeLineDiff("", "one\ntwo");
+  assert.deepEqual([created.added, created.removed], [2, 0]);
+});
+
+test("formatFileDiff: ● <ourTool>(path) header + numbered lines; renderFileDiff only colors", () => {
+  const d = computeLineDiff("a\nb\nc", "a\nB\nc");
+  const plain = formatFileDiff("f.txt", "edit_file", d);
+  assert.match(plain, /^● edit_file\(f\.txt\)  \+1 -1/); // OUR tool name, not "Update"
+  assert.match(plain, /\d+ - b/); // numbered removed line
+  assert.match(plain, /\d+ \+ B/); // numbered added line
+  const colored = renderFileDiff(plain, makeTheme(true));
+  assert.ok(colored.includes("\x1b[")); // colorized
+  assert.equal(stripAnsi(colored), plain); // styling only — text unchanged
 });
 
 test("formatDiffStat: +N -N (green/red), ±0 when empty", () => {

@@ -7,7 +7,7 @@ import type { AgentEvent } from "../agent/agent.ts";
 import { type Theme, makeTheme } from "./theme.ts";
 import { truncateToWidth } from "./width.ts";
 import { renderMarkdown } from "./markdown.ts";
-import { looksLikeDiff, renderDiff, diffStats, formatDiffStat } from "./diff.ts";
+import { looksLikeDiff, renderDiff, diffStats, formatDiffStat, renderFileDiff } from "./diff.ts";
 import { formatContextMeter } from "./meter.ts";
 
 export interface RenderCtx {
@@ -34,8 +34,15 @@ export function renderEvent(e: AgentEvent, ctx: RenderCtx): string {
     return pfx("\n" + (ctx.markdown ? renderMarkdown(text, t, ctx.cols) : t.assistant(text)));
   }
   if (e.type === "tool_result") {
+    // a `● <tool>(path)  +A -R` block from write/edit/multi_edit → numbered, colorized file diff
+    const gi = e.content.startsWith("● ") ? 0 : e.content.indexOf("\n● ");
+    if (gi >= 0) {
+      const summary = e.content.slice(0, gi).trim();
+      const pre = summary ? pfx(t.toolResult(`  ↳ [${e.decision}] ${summary}`)) + "\n" : "";
+      return pre + renderFileDiff(e.content.slice(gi === 0 ? 0 : gi + 1), t);
+    }
     if (looksLikeDiff(e.content)) {
-      const { added, removed } = diffStats(e.content); // a +N -N summary above the diff
+      const { added, removed } = diffStats(e.content); // a +N -N summary above a raw unified diff (e.g. `git diff`)
       return pfx(t.dim(`  ↳ ${e.tool} `) + formatDiffStat(added, removed, t) + "\n" + renderDiff(e.content, t));
     }
     const oneLine = e.content.replace(/\s+/g, " ");

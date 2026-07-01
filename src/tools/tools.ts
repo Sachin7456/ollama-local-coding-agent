@@ -11,7 +11,7 @@
 import fs from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import path from "node:path";
-import { computeLineDiff } from "../ui/diff.ts";
+import { computeLineDiff, formatFileDiff } from "../ui/diff.ts";
 import { exec, execFile } from "node:child_process";
 import type { ToolDef } from "../model/ollamaClient.ts";
 
@@ -405,8 +405,8 @@ export const writeFileTool: Tool = {
         /* ignore */
       }
     }
-    const wdiff = computeLineDiff(prevContent, content, rel);
-    return `Wrote ${Buffer.byteLength(content, "utf8")} bytes to ${rel}.` + (wdiff ? "\n" + wdiff : "");
+    const wd = computeLineDiff(prevContent, content);
+    return `Wrote ${Buffer.byteLength(content, "utf8")} bytes to ${rel}.` + (wd.added + wd.removed > 0 ? "\n" + formatFileDiff(rel, "write_file", wd) : "");
   },
 };
 
@@ -528,8 +528,8 @@ export const editFileTool: Tool = {
             /* ignore */
           }
         }
-        const wsdiff = computeLineDiff(content, rebuilt, rel);
-        return `Edited ${rel} (1 replacement, matched ignoring whitespace).` + (wsdiff ? "\n" + wsdiff : "");
+        const wsd = computeLineDiff(content, rebuilt);
+        return `Edited ${rel} (1 replacement, matched ignoring whitespace).` + (wsd.added + wsd.removed > 0 ? "\n" + formatFileDiff(rel, "edit_file", wsd) : "");
       }
       if (starts.length > 1) {
         return `Error: old_string not found exactly; a whitespace-insensitive match is ambiguous (${starts.length} candidates) in ${rel}. Provide more exact/surrounding text.`;
@@ -554,8 +554,8 @@ export const editFileTool: Tool = {
         /* ignore */
       }
     }
-    const ediff = computeLineDiff(content, updated, rel);
-    return `Edited ${rel} (${args.replace_all ? `${count} replacements` : "1 replacement"}).` + (ediff ? "\n" + ediff : "");
+    const ed = computeLineDiff(content, updated);
+    return `Edited ${rel} (${args.replace_all ? `${count} replacements` : "1 replacement"}).` + (ed.added + ed.removed > 0 ? "\n" + formatFileDiff(rel, "edit_file", ed) : "");
   },
 };
 
@@ -656,8 +656,8 @@ export const multiEditTool: Tool = {
         /* ignore */
       }
     }
-    const mdiff = computeLineDiff(content, working, rel);
-    return `Edited ${rel} (${edits.length} edits applied, ${totalReplacements} replacements).` + (mdiff ? "\n" + mdiff : "");
+    const md = computeLineDiff(content, working);
+    return `Edited ${rel} (${edits.length} edits applied, ${totalReplacements} replacements).` + (md.added + md.removed > 0 ? "\n" + formatFileDiff(rel, "multi_edit", md) : "");
   },
 };
 
