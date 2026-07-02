@@ -22,6 +22,7 @@ export interface Theme {
   code: (s: string) => string; // inline code / fenced code
   bold: (s: string) => string; // markdown **strong**
   italic: (s: string) => string; // markdown *emphasis*
+  inverse: (s: string) => string; // reverse-video emphasis (word-level diff highlights)
 }
 
 export function makeTheme(enabled: boolean): Theme {
@@ -45,6 +46,7 @@ export function makeTheme(enabled: boolean): Theme {
     code: c.yellow,
     bold: c.bold,
     italic: c.italic,
+    inverse: c.inverse,
   };
 }
 

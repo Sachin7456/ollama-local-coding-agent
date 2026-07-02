@@ -15,11 +15,27 @@ import {
   patternToRegExp,
   FIND_FILES_MAX_RESULTS,
   powershellTool,
+  todoWriteTool,
   type ToolContext,
 } from "../src/tools/tools.ts";
 
 let tmp = "";
 let ctx: ToolContext;
+
+test("todo_write: renders a checklist; validates content + status", async () => {
+  const ok = await todoWriteTool.execute(
+    { todos: [{ content: "Read config", status: "completed" }, { content: "Run tests", status: "in_progress", activeForm: "Running tests" }, { content: "Write docs", status: "pending" }] },
+    { cwd: "." },
+  );
+  assert.match(ok, /Task list \(1\/3\)/);
+  assert.match(ok, /✓ Read config/);
+  assert.match(ok, /▶ Running tests/); // in_progress shows activeForm
+  assert.match(ok, /☐ Write docs/);
+  assert.match(await todoWriteTool.execute({ todos: [{ content: "", status: "pending" }] }, { cwd: "." }), /Error: todo #1 needs/);
+  assert.match(await todoWriteTool.execute({ todos: [{ content: "x", status: "bogus" }] }, { cwd: "." }), /Error: todo #1 'status'/);
+  assert.match(await todoWriteTool.execute({ todos: "nope" as unknown as [] }, { cwd: "." }), /must be an array/);
+  assert.equal(todoWriteTool.readOnly, true); // planning tool → auto-allowed
+});
 
 before(async () => {
   tmp = await fs.mkdtemp(path.join(os.tmpdir(), "qh-m2-"));

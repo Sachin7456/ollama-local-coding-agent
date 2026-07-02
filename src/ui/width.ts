@@ -7,9 +7,11 @@
 
 // Matches CSI sequences (colors, cursor moves, erases) so they contribute zero width.
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+// Matches OSC sequences (e.g. OSC-8 hyperlinks: ESC ] 8 ; ; URL ST) terminated by BEL or ST — also zero width.
+const OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 
 export function stripAnsi(s: string): string {
-  return s.replace(ANSI_RE, "");
+  return s.replace(OSC_RE, "").replace(ANSI_RE, "");
 }
 
 type Range = readonly [number, number];
@@ -22,8 +24,10 @@ const ZERO: Range[] = [
 ];
 
 // Wide (2 cells): Hangul, CJK, Kana, fullwidth forms, the main emoji/pictograph blocks.
+// 231A/231B (watch/hourglass) + 23E9–23FA (AV symbols incl. ⏳) render 2 cells in modern terminals — counting them
+// as 1 desynced the pinned footer's row math by one line per repaint (field bug: typing ate a line above).
 const WIDE: Range[] = [
-  [0x1100, 0x115f], [0x2329, 0x232a], [0x2e80, 0x303e], [0x3041, 0x33ff], [0x3400, 0x4dbf],
+  [0x1100, 0x115f], [0x231a, 0x231b], [0x2329, 0x232a], [0x23e9, 0x23fa], [0x2e80, 0x303e], [0x3041, 0x33ff], [0x3400, 0x4dbf],
   [0x4e00, 0x9fff], [0xa000, 0xa4cf], [0xac00, 0xd7a3], [0xf900, 0xfaff], [0xfe10, 0xfe19],
   [0xfe30, 0xfe6f], [0xff00, 0xff60], [0xffe0, 0xffe6], [0x1f300, 0x1f64f], [0x1f680, 0x1f9ff],
   [0x1fa00, 0x1faff], [0x20000, 0x3fffd],

@@ -3,8 +3,9 @@
 // (or cancel/eof). DIP: depends only on io.ts interfaces, so it's swappable/fake-able. The interactive redraw itself
 // isn't unit-tested (real TTY) — the correctness lives in the pure reducers; this is thin orchestration + repaint.
 //
-// Limitations (documented): the terminal cursor sits at the end of the region (edits are correct; caret is not
-// repositioned mid-line). Callers guard with isTTY and can fall back to plain readline (QWEN_HARNESS_PLAIN_INPUT=1).
+// The real caret is placed each paint via caretRowCol (wrap + gutter aware); complex grapheme/CJK widths are
+// best-effort. Extras (all guarded, default-safe): terminal-resize repaint, drag-and-drop file paths, and opt-in
+// mouse click-to-move. Callers guard with isTTY and can fall back to plain readline (QWEN_HARNESS_PLAIN_INPUT=1).
 
 import type { KeySource, Screen, Key } from "./io.ts";
 import type { Theme } from "./theme.ts";
@@ -17,6 +18,13 @@ import type { CommandSpec } from "./commands.ts";
 import { stringWidth } from "./width.ts";
 import { PasteStore } from "./paste.ts";
 import { suggest } from "./autosuggest.ts";
+import { caretRowCol, indexFromRowCol } from "./caret.ts";
+import { splitDropTokens, looksLikePath, normalizeDroppedPaths } from "./dnd.ts";
+import { isLeftClick, isLeftDrag } from "./mouse.ts";
+import { isDoubleClick, orderSpan, extractSelection, renderSelectedRow, type Press, type Cell } from "./mouseSelect.ts";
+import { buildViewportRows, type ViewportModel } from "./viewportModel.ts";
+import { osc52Copy } from "./clipboard.ts";
+import { looksLikeSecret } from "./secretMask.ts";
 
 export interface InputDeps {
   keys: KeySource;
@@ -30,6 +38,14 @@ export interface InputOptions {
   history: string[]; // newest-first
   files: () => string[]; // lazy workspace file list for @ (caller caches)
   onModeCycle?: () => string; // Shift+Tab → cycle permission mode; returns the fresh status line to show
+  mouse?: boolean; // opt-in (QWEN_HARNESS_MOUSE=1): left-click moves the caret
+  footerLine?: string; // rendered BELOW the input/overlays (composer bottom rule + dim status hints)
+  initialText?: string; // pre-filled buffer (e.g. a draft typed while the previous turn was still running)
+  resetSeq?: string; // full-reset escape for stale-paint recovery (screenReset.fullResetSeq; default = viewport-only)
+  replayTail?: () => string; // transcript tail to re-print after a full reset (so a resize doesn't blank the chat)
+  dragSelect?: boolean; // enable press+drag selection — ONLY when replayTail mirrors the whole screen (pinned mode),
+  // otherwise the highlight would repaint rows with text that was never recorded (and copy the wrong thing)
+  nowFn?: () => number; // injectable clock for double-click timing (tests); default Date.now
 }
 
 export type InputOutcome = { kind: "submit"; text: string } | { kind: "cancel" } | { kind: "eof" };
@@ -44,13 +60,27 @@ type Overlay =
 export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOutcome> {
   const { keys, screen, theme } = deps;
   return new Promise<InputOutcome>((resolve) => {
-    let ed = editor.emptyEditor();
+    let ed = opts.initialText ? editor.withText(opts.initialText) : editor.emptyEditor();
     let overlay: Overlay = { type: "none" };
     let histCursor = -1; // -1 = editing the live draft
     let draft = "";
     let lastRows = 0;
     let statusLine = opts.statusLine; // mutable so Shift+Tab can refresh the mode badge live
+    let lastCursorRow = 0; // 0-based row (from region top) the cursor was LEFT on after the previous paint
     const pasteStore = new PasteStore(); // bracketed pastes collapse to placeholders, expand on submit
+    let unsubResize: () => void = () => {}; // torn down in finish() (assigned below once screen/keys are wired)
+    let unsubMouse: () => void = () => {};
+    let stash = ""; // Ctrl+S swaps the buffer with this slot (park a half-typed prompt, restore it later)
+    let lastEscAt = 0; // double-Esc (within 600ms) clears a non-empty line
+    // Drag-selection state (opt-in mouse): single press ARMS a drag, motion paints the highlight, release copies.
+    // A DOUBLE-click is the caret-move gesture. Cleared by any keypress or the next click.
+    let selAnchor: Cell | null = null; // press position while the button is held
+    let selPoint: Cell | null = null; // latest drag position
+    let selModel: ViewportModel | null = null; // screen model captured by the drag-start SNAP (see the mouse block)
+    let selPainted: { lo: number; hi: number } | null = null; // rows currently showing highlight
+    let selDirty = false; // highlight rows exist on screen (possibly over transcript rows)
+    let lastPress: Press | null = null; // for double-click detection
+    let flash = ""; // one-shot dim hint under the composer (e.g. "selection copied"), cleared on the next key
 
     const countRows = (content: string): number => {
       const cols = Math.max(1, screen.columns());
@@ -66,18 +96,83 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
       const ghost = overlay.type === "none" && ed.cursor === ed.text.length ? suggest(ed.text, opts.history).split("\n")[0] : "";
       parts.push(ghost ? inputLine + theme.dim(ghost) : inputLine);
       if (overlay.type === "palette" || overlay.type === "mention" || overlay.type === "argmenu") {
-        parts.push(list.renderList(overlay.state, theme));
-      } else if (overlay.type === "search") parts.push(rsearch.renderSearch(overlay.state, opts.history, theme));
+        parts.push(list.renderList(overlay.state, theme, 8, true)); // with a key-hint legend
+      } else if (overlay.type === "search") parts.push(rsearch.renderSearch(overlay.state, opts.history, theme, true));
+      if (opts.footerLine) parts.push(opts.footerLine); // composer bottom rule + hints (caret math is bottom-relative)
+      if (flash) parts.push(flash); // one-shot hint (cleared on the next keypress)
       return parts.join("\n");
     };
+    const caretRC = () => caretRowCol(ed.text, ed.cursor, stringWidth(opts.prompt), screen.columns());
+    const statusRowsOf = () => (statusLine ? countRows(statusLine) : 0);
+    // Width stamp for SELF-HEALING repaints: the terminal width is re-read at the top of EVERY paint and compared
+    // to the width the previous frame was painted at. On a mismatch all painted-row math is garbage (the emulator
+    // rewrapped our rows — possibly pushing stale copies into scrollback where no erase can reach), so the paint
+    // starts with a full reset + transcript replay. This heals even when a resize EVENT was missed or coalesced —
+    // the next keystroke's paint fixes the screen. (Recipe notes: THIRD_PARTY_NOTICES §5.)
+    let paintedCols = screen.columns();
+    const resetSeq = opts.resetSeq ?? "\x1b[2J\x1b[H";
+    const cleanSlate = (): void => {
+      paintedCols = screen.columns();
+      selAnchor = selPoint = null; // any painted highlight is about to be wiped with everything else
+      selModel = null;
+      selPainted = null;
+      selDirty = false;
+      screen.write(resetSeq);
+      if (opts.replayTail) screen.write(opts.replayTail());
+      lastRows = 0; // nothing of ours is on screen anymore
+      lastCursorRow = 0;
+    };
+    // Drop the selection: restore exactly the rows the highlight touched from the same row model that painted them
+    // (a full reset here would be disproportionate — it wipes scrollback for a viewport-only cleanup). The restored
+    // rows render plain; their styling returns on the next real full reset (resize / Ctrl+B).
+    const clearSelection = (): void => {
+      const dirty = selDirty;
+      const painted = selPainted;
+      const model = selModel;
+      selAnchor = selPoint = null;
+      selModel = null;
+      selPainted = null;
+      selDirty = false;
+      if (!dirty) return;
+      if (painted && model) {
+        screen.beginSync();
+        screen.hideCursor();
+        for (let y = Math.max(0, painted.lo); y <= painted.hi && y < model.rows.length; y++) {
+          screen.place(y + 1, 1);
+          screen.clearLine();
+          screen.write(model.rows[y].text);
+        }
+        screen.place(model.frameTop + 1 + lastCursorRow, 1); // re-park for paint()'s relative math
+        screen.endSync();
+        paint();
+      } else {
+        // the row model is gone (e.g. an external clean slate raced us) — a fresh paint is all that's left to do
+        paint();
+      }
+    };
     const paint = (): void => {
+      if (screen.columns() !== paintedCols) cleanSlate(); // width changed since the last frame → stale coordinates
+      screen.hideCursor(); // avoid flicker while we repaint the region
       const content = build();
       if (lastRows > 0) {
-        screen.up(lastRows - 1);
+        // return to the region's TOP from wherever the caret was actually left (the caret sits on the INPUT row,
+        // which is mid-region when a footer renders below — assuming "last row" here ate one line above per paint)
+        screen.up(lastCursorRow);
+        screen.cursorTo(0);
         screen.clearBelow();
       }
       screen.write(content);
       lastRows = countRows(content);
+      lastCursorRow = lastRows - 1; // cursor is at the end of the last painted line right now
+      // place + show the REAL caret exactly where you're editing (skip while an overlay is capturing keys)
+      if (overlay.type === "none") {
+        const { row, col } = caretRC();
+        const target = statusRowsOf() + row;
+        screen.moveCursor(0, -Math.max(0, lastRows - 1 - target));
+        screen.cursorTo(col);
+        lastCursorRow = Math.min(target, lastRows - 1);
+        screen.showCursor();
+      }
     };
     let done = false;
     const finish = (outcome: InputOutcome): void => {
@@ -85,9 +180,19 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
       done = true;
       unsub();
       unsubPaste();
+      unsubResize();
+      unsubMouse();
+      // Release mouse tracking EXPLICITLY: keys.stop() only does it when the raw-mode depth reaches zero, and in
+      // pinned/queue mode a session-long holder keeps it above zero — tracking would leak into //editor and turns.
+      if (opts.mouse) keys.disableMouse?.();
       keys.stop();
       screen.showCursor();
-      screen.write("\n");
+      // Collapse the whole composer frame out of the transcript: erase the region (rules, hints, overlays) and, on
+      // submit, leave ONLY the `❯ message` line behind — the scrollback reads like a clean conversation.
+      screen.up(lastCursorRow);
+      screen.cursorTo(0);
+      screen.clearBelow();
+      if (outcome.kind === "submit") screen.write(editor.renderInput(ed, opts.prompt) + "\n");
       // expand any "[Pasted text #N]" placeholders back to their full content before handing the text off.
       const out: InputOutcome = outcome.kind === "submit" ? { kind: "submit", text: pasteStore.expand(outcome.text) } : outcome;
       resolve(out);
@@ -119,7 +224,26 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
     };
 
     const onKey = (k: Key): void => {
-      if (k.ctrl && k.name === "c") return finish({ kind: "cancel" });
+      if (k.name !== "escape") lastEscAt = 0; // ANY other key breaks an Esc-Esc chain — wherever it's handled
+      if (flash || selDirty) {
+        // any keypress dismisses the one-shot hint and the mouse-selection highlight (terminal convention)
+        flash = "";
+        clearSelection();
+      }
+      // Ctrl+C (readline convention): close an open overlay, else clear a non-empty line, else report cancel
+      // (the caller turns an empty-line cancel into "press again to exit").
+      if (k.ctrl && k.name === "c") {
+        if (overlay.type !== "none") {
+          overlay = { type: "none" };
+          return paint();
+        }
+        if (ed.text !== "") {
+          ed = editor.emptyEditor();
+          histCursor = -1;
+          return paint();
+        }
+        return finish({ kind: "cancel" });
+      }
       if (k.ctrl && k.name === "d" && ed.text === "") return finish({ kind: "eof" });
       // Shift+Tab (CBT \x1b[Z → {name:"tab",shift:true}) cycles the permission mode live, keeping the typed buffer.
       if (k.name === "tab" && k.shift) {
@@ -215,13 +339,47 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
         overlay = { type: "search", state: rsearch.makeSearch() };
         return paint();
       }
-      // accept the ghost-text suggestion: Right/End at end of buffer
-      if ((k.name === "right" || k.name === "end") && ed.cursor === ed.text.length) {
+      // Ctrl+L: readline convention — full clean slate (viewport + scrollback junk) and repaint from the top.
+      if (k.ctrl && k.name === "l") {
+        cleanSlate();
+        return paint();
+      }
+      // Ctrl+S: stash/unstash — swap the buffer with the stash slot (park a draft, run something else, restore).
+      // A swap never loses text: the old stash lands back in the buffer.
+      if (k.ctrl && k.name === "s") {
+        const cur = ed.text;
+        ed = editor.replace(editor.emptyEditor(), stash, stash.length);
+        stash = cur;
+        histCursor = -1; // the swap is an edit — Up must snapshot THIS buffer as the draft
+        return paint();
+      }
+      // Esc-Esc on a non-empty line clears it (single Esc stays a no-op so menus/overlays keep their meaning).
+      if (k.name === "escape") {
+        const now = Date.now();
+        if (ed.text !== "" && now - lastEscAt < 600) {
+          ed = editor.emptyEditor();
+          histCursor = -1;
+          lastEscAt = 0;
+          return paint();
+        }
+        lastEscAt = now;
+        return;
+      }
+      // Ctrl+B (or Ctrl+End where the keyboard has one): CLEAN-SLATE redraw — same as Ctrl+L. This is also the
+      // cleanup key for any leftover junk (a width-resize deposits rewrapped copies into SCROLLBACK, which only the
+      // full reset's ED3 can remove — a plain viewport clear provably cannot).
+      if (k.ctrl && (k.name === "end" || k.name === "b")) {
+        cleanSlate();
+        return paint();
+      }
+      // accept the ghost-text suggestion: Right/End/Tab at end of buffer (Tab = the muscle-memory fill key)
+      if ((k.name === "right" || k.name === "end" || (k.name === "tab" && !k.shift)) && ed.cursor === ed.text.length) {
         const g = suggest(ed.text, opts.history).split("\n")[0];
         if (g) {
           ed = editor.replace(ed, ed.text + g, ed.text.length + g.length);
           return paint();
         }
+        if (k.name === "tab") return; // Tab with no suggestion: swallow (don't insert a literal tab)
       }
       const r = editor.applyKey(ed, k);
       if (r.submit !== undefined) return finish({ kind: "submit", text: r.submit });
@@ -242,13 +400,126 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
 
     const unsub = keys.onKey(onKey);
     const unsubPaste = keys.onPaste((text) => {
-      const { insert } = pasteStore.add(text); // large paste → "[Pasted text #N +K lines]" placeholder
+      // Drag-and-drop: when the WHOLE paste is file path(s) (terminals quote/space-escape them), insert clean paths
+      // instead of collapsing to a placeholder. Otherwise fall back to the normal large-paste placeholder.
+      // A paste that LOOKS LIKE A SECRET is always collapsed (never echoed into scrollback); it still expands into
+      // the submitted message — masking is display-only.
+      const tokens = splitDropTokens(text);
+      const isDrop = tokens.length > 0 && tokens.every(looksLikePath);
+      const secret = !isDrop && looksLikeSecret(text);
+      const insert = isDrop
+        ? normalizeDroppedPaths(text).join(" ") // unquoted + drive letter uppercased
+        : pasteStore.add(text, secret ? { maxLines: 0, maxChars: 0 } : {}).insert;
       ed = editor.replace(ed, ed.text.slice(0, ed.cursor) + insert + ed.text.slice(ed.cursor), ed.cursor + insert.length);
       histCursor = -1;
       syncPalette();
       if (overlay.type === "none") syncMention();
       paint();
     });
+    // Terminal resize (SIGWINCH): handled SYNCHRONOUSLY — paint() re-reads the width and takes the full-reset path
+    // itself when it changed (see paintedCols above). Debouncing was tried and REVERTED: it opens a window where the
+    // terminal has the new width but our frame has old coordinates, so any mid-window keystroke repaint garbles the
+    // screen, and the drag's rewrapped deposits in scrollback survived the viewport-only clear anyway. Synchronous
+    // full-reset paints are each atomic (the reset + replay + frame land in one write burst), so a drag just shows
+    // a stream of clean frames.
+    unsubResize = screen.onResize
+      ? screen.onResize(() => {
+          if (done) return; // the composer already finished — never paint over whatever came after
+          paint();
+        })
+      : () => {};
+    // Mouse (opt-in): DOUBLE-click moves the caret; a single press+drag paints a selection (inverse video) and
+    // copies it on release (OSC 52 → system clipboard), exactly like native terminal selection — which tracking
+    // mode takes away, so we give it back ourselves. Best-effort screen math — assumes the painted content ends at
+    // the bottom rows (the common case after output scrolls up; same assumption the caret mapping always made).
+    if (opts.mouse && keys.onMouse && keys.enableMouse) {
+      keys.enableMouse();
+      const caretFromClick = (e: Cell): void => {
+        const cols = Math.max(1, screen.columns());
+        const blockTop = screen.rows() - lastRows + 1; // 1-based top row of the painted region
+        const rowInInput = e.y + 1 - blockTop - statusRowsOf();
+        if (rowInInput < 0) return;
+        const idx = indexFromRowCol(ed.text, rowInInput, e.x, stringWidth(opts.prompt), cols);
+        ed = editor.replace(ed, ed.text, idx); // same text, moved caret
+        paint();
+      };
+      const paintSelection = (): void => {
+        if (!selAnchor || !selPoint || !selModel) return;
+        const span = orderSpan(selAnchor, selPoint);
+        // repaint the union of the previous and the current highlight range, so rows the drag LEFT go plain again
+        const lo = Math.max(0, Math.min(span.from.y, selPainted ? selPainted.lo : span.from.y));
+        const hi = Math.min(selModel.rows.length - 1, Math.max(span.to.y, selPainted ? selPainted.hi : span.to.y));
+        screen.beginSync();
+        screen.hideCursor();
+        for (let y = lo; y <= hi; y++) {
+          const row = selModel.rows[y];
+          screen.place(y + 1, 1);
+          screen.clearLine();
+          if (y >= span.from.y && y <= span.to.y) {
+            const fromCol = y === span.from.y ? span.from.x : 0;
+            const toCol = y === span.to.y ? span.to.x : Number.MAX_SAFE_INTEGER;
+            screen.write(renderSelectedRow(row.text, fromCol, toCol));
+          } else {
+            screen.write(row.text); // plain re-render (styling returns on the clean slate when selection clears)
+          }
+        }
+        selPainted = { lo: span.from.y, hi: span.to.y };
+        selDirty = true;
+        // park the cursor back where paint() left it so the next relative repaint still lines up
+        screen.place(selModel.frameTop + 1 + lastCursorRow, 1);
+        screen.endSync();
+      };
+      const now = opts.nowFn ?? Date.now;
+      unsubMouse = keys.onMouse((e) => {
+        if (overlay.type !== "none") return;
+        if (opts.dragSelect && isLeftDrag(e) && selAnchor) {
+          if (!selModel) {
+            // SNAP at drag start: guessing how an arbitrary screen is laid out proved wrong in the field (blank
+            // model rows painted over real content = "text disappears"). So make the screen MATCH the model by
+            // construction: one clean slate + replay + frame repaint from home, then model that exact layout.
+            const anchor = selAnchor; // cleanSlate() clears selection state — carry the arm across the snap
+            screen.beginSync();
+            cleanSlate();
+            paint();
+            screen.endSync();
+            selAnchor = anchor;
+            selModel = buildViewportRows(opts.replayTail ? opts.replayTail() : "", build(), Math.max(1, screen.columns()), screen.rows());
+          }
+          selPoint = { x: e.x, y: e.y };
+          paintSelection();
+          return;
+        }
+        if (isLeftClick(e)) {
+          const press: Press = { at: now(), x: e.x, y: e.y };
+          const dbl = isDoubleClick(lastPress, press);
+          lastPress = press;
+          clearSelection(); // a fresh press always dismisses the previous highlight
+          if (dbl) return caretFromClick(press); // double-click = the deliberate caret-move gesture
+          if (opts.dragSelect) selAnchor = { x: e.x, y: e.y }; // single press only ARMS a drag-selection
+          return;
+        }
+        if (!e.pressed && (e.button & 0b11000011) === 0 && selAnchor) {
+          // LEFT release (right/middle/wheel don't end a drag): a real drag copies its selection; a plain
+          // click (no drag) does nothing on its own — the caret only moves on double-click
+          if (selPoint && selModel && (selPoint.x !== selAnchor.x || selPoint.y !== selAnchor.y)) {
+            const text = extractSelection(selModel.rows, selAnchor, selPoint);
+            if (text.trim()) {
+              const c = osc52Copy(text, process.env);
+              screen.write(c.seq); // the terminal puts it on the system clipboard (works over SSH too)
+              flash = theme.dim(`(selection → clipboard, ${c.copied} chars${c.truncated ? ", truncated" : ""})`);
+            }
+            lastPress = null; // a drag is not the first half of a double-click
+            // Clear the highlight NOW, while the screen still has the exact geometry the snap modeled — the
+            // hint row the clear's repaint adds can grow the frame and scroll everything up, after which the
+            // painted row indices would be stale (a deferred clear then restores rows one row off).
+            clearSelection(); // restores the touched rows, then paint() shows the hint + the cursor again
+          } else {
+            selAnchor = null; // a plain click never painted anything — just disarm
+            selPoint = null;
+          }
+        }
+      });
+    }
     keys.start();
     screen.hideCursor();
     paint();

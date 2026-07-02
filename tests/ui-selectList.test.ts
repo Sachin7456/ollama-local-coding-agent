@@ -2,7 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { makeList, filtered, applyKey, renderList, type ListState } from "../src/ui/selectList.ts";
+import { makeList, filtered, applyKey, renderList, listHint, type ListState } from "../src/ui/selectList.ts";
 import { makeTheme } from "../src/ui/theme.ts";
 import type { Key } from "../src/ui/io.ts";
 
@@ -42,4 +42,12 @@ test("renderList marks the selected row; plain vs themed", () => {
   assert.ok(!out.includes("\x1b"));
   assert.ok(renderList({ ...list(), index: 1 }, makeTheme(true)).includes("\x1b["));
   assert.equal(renderList({ items: [], filter: "", index: 0 }, makeTheme(false)), "  (no matches)");
+});
+
+test("renderList hint: opt-in key legend appended; off by default", () => {
+  const plain = renderList({ ...list(), index: 0 }, makeTheme(false));
+  assert.ok(!plain.includes("esc cancel"), "no hint by default");
+  const withHint = renderList({ ...list(), index: 0 }, makeTheme(false), 8, true);
+  assert.ok(withHint.includes("esc cancel") && withHint.includes("↑/↓"));
+  assert.ok(listHint(makeTheme(false)).includes("select"));
 });

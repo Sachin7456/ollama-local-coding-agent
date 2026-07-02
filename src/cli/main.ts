@@ -20,7 +20,7 @@ import { preflight, formatPreflight, checkMemoryHeadroom } from "../cli/prefligh
 import { interruptAction, shellGuidance, parseAskReply, parseTrustReply, runLines, isCommandLine } from "../cli/repl.ts";
 import { Semaphore } from "../orchestration/gate.ts";
 import { runOrchestrator } from "../orchestration/orchestrator.ts";
-import { Session, listSessions, validateAndRecoverCwd, setSessionTitle, sessionTitle } from "../state/session.ts";
+import { Session, listSessions, validateAndRecoverCwd, setSessionTitle, sessionTitle, harnessDir } from "../state/session.ts";
 import { runSelect } from "../ui/runSelect.ts";
 import { rememberTool, recallTool, buildMemoryBlock } from "../state/memory.ts";
 import { performStartupMigrations } from "../state/migration.ts";
@@ -38,19 +38,36 @@ import { loadHistorySeed, attachHistory, saveHistory } from "../ui/history.ts";
 import { resolveCommand, formatHelp, commandSummary, suggest } from "../ui/commands.ts";
 import { formatContextMeter } from "../ui/meter.ts";
 import { formatStatusLine, relativeTime } from "../ui/statusline.ts";
+import { labeledRule } from "../ui/box.ts";
 import { formatPicker, parsePick, type PickerRow } from "../ui/picker.ts";
 import { emptyTally, addTurn, formatUsage } from "../ui/usage.ts";
 import { searchTranscript } from "../ui/transcriptSearch.ts";
 import { permissionPrompt } from "../ui/permissionPrompt.ts";
 import type { PermChoice } from "../ui/permissionDialog.ts";
-import { renderEvent } from "../ui/render.ts";
+import { renderEvent, renderEventJson } from "../ui/render.ts";
 import { listFiles } from "../ui/fileMentions.ts";
 import { runShell } from "../ui/shellMode.ts";
 import { readInput } from "../ui/inputController.ts";
 import { NodeKeySource } from "../ui/keys.ts";
 import { NodeScreen } from "../ui/screen.ts";
-import { runSpinner } from "../ui/spinner.ts";
+import { runSpinner, formatSpinner, formatElapsed, ElapsedTimer, prefersReducedMotion } from "../ui/spinner.ts";
+import { LiveFooter } from "../ui/liveFooter.ts";
+import { fullResetSeq } from "../ui/screenReset.ts";
+import { ScrollTail } from "../ui/scrollTail.ts";
+import { renderDashboard } from "../ui/dashboard.ts";
 import { cycleMode } from "../ui/modes.ts";
+import { bellEnabled, desktopNotifyEnabled, notifyCommand } from "../ui/notify.ts";
+import { terminalNotify } from "../ui/notifyChannel.ts";
+import { osc52Copy } from "../ui/clipboard.ts";
+import { setTitleSeq } from "../ui/title.ts";
+import { setBeforeWriteHook } from "../tools/tools.ts";
+import { snapshotBeforeWrite, rewindPoints, rewindTo } from "../state/checkpoints.ts";
+import { looksLikeSecret, maskSecretPreview } from "../ui/secretMask.ts";
+import { firstRunTips, isOnboarded, markOnboarded } from "../ui/onboarding.ts";
+import { imageProtocol, inlineImageSeq } from "../ui/image.ts";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 
 const SYSTEM_PROMPT = `You are a coding assistant working in a local project directory.
 You have tools: read_file, find_files, grep, write_file, edit_file, multi_edit, and a shell tool.
@@ -81,6 +98,7 @@ interface CliArgs {
   resume?: string;
   listSessions: boolean;
   maxTurns?: number;
+  json: boolean; // --json / --output-format json: emit one JSON event per line (clean for scripts/piping)
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -91,6 +109,7 @@ function parseArgs(argv: string[]): CliArgs {
   let resume: string | undefined;
   let listSessions = false;
   let maxTurns: number | undefined;
+  let json = false;
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -110,12 +129,20 @@ function parseArgs(argv: string[]): CliArgs {
       if (Number.isFinite(n) && n > 0) maxTurns = Math.trunc(n);
     } else if (a === "--resume" || a === "-r") resume = argv[++i];
     else if (a === "--list-sessions") listSessions = true;
-    else if (a.startsWith("-") && a !== "-" && !/^-\d/.test(a)) {
-      console.error(`⛔ unknown flag "${a}". Valid: --model, --worker, --mode, --multi, --max-turns, --resume, --list-sessions`);
+    else if (a === "--json") json = true;
+    else if (a === "--output-format") {
+      const f = argv[++i];
+      if (f === "json") json = true;
+      else if (f !== "text" && f !== undefined) {
+        console.error(`⛔ invalid --output-format "${f}". Valid: text, json`);
+        process.exit(1);
+      }
+    } else if (a.startsWith("-") && a !== "-" && !/^-\d/.test(a)) {
+      console.error(`⛔ unknown flag "${a}". Valid: --model, --worker, --mode, --multi, --max-turns, --resume, --list-sessions, --json, --output-format`);
       process.exit(1);
     } else rest.push(a);
   }
-  return { model, worker, task: rest.join(" ").trim() || undefined, mode, multi, resume, listSessions, maxTurns };
+  return { model, worker, task: rest.join(" ").trim() || undefined, mode, multi, resume, listSessions, maxTurns, json };
 }
 
 // Event rendering now lives in ui/render.ts (themed, width-aware, markdown/diff); main.ts builds onEvent closures
@@ -237,6 +264,40 @@ async function main(): Promise<void> {
   const richInput = Boolean(stdin.isTTY) && process.env.QWEN_HARNESS_PLAIN_INPUT !== "1";
   const keySource = richInput ? new NodeKeySource() : null; // owns stdin in rich mode (main input + approval dialog)
   const screenImpl = richInput ? uiScreen : null;
+  const pinned = richInput && process.env.QWEN_HARNESS_PIN === "1"; // opt-in: pin the composer to the bottom (DECSTBM)
+  const bell = bellEnabled(process.env, Boolean(stdout.isTTY)); // default-on for a TTY; QWEN_HARNESS_BELL=0 to silence
+  const desktopNotify = desktopNotifyEnabled(process.env); // opt-in QWEN_HARNESS_NOTIFY=1: OS toast when a turn finishes
+  const reducedMotion = prefersReducedMotion(process.env); // a11y / low-distraction: static spinner glyph + slow repaint
+  const fireDesktopNotify = (title: string, message: string): void => {
+    const cmd = notifyCommand(process.platform, title, message);
+    if (!cmd) return;
+    try {
+      // no `detached` — on Windows a detached+ignored child proved unreliable for toast delivery; a plain
+      // hidden child with unref() still never blocks the REPL.
+      const child = spawn(cmd.cmd, cmd.args, { stdio: "ignore", windowsHide: true });
+      child.on("error", () => {}); // notifier not installed (e.g. no notify-send) → ignore silently
+      child.unref();
+    } catch {
+      /* ignore — notifications are best-effort */
+    }
+  };
+  const showImage = (p: string): void => {
+    const resolved = path.isAbsolute(p) ? p : path.join(ctx.cwd, p);
+    const proto = imageProtocol(process.env);
+    if (!proto) {
+      console.log(theme.dim(`(this terminal has no inline-image support — path: ${resolved})`));
+      return;
+    }
+    try {
+      if (fs.statSync(resolved).size > 5_000_000) {
+        console.log(theme.dim(`(image too large to inline (>5MB) — path: ${resolved})`));
+        return;
+      }
+      stdout.write(inlineImageSeq(proto, fs.readFileSync(resolved).toString("base64"), path.basename(resolved)) + "\n");
+    } catch (e) {
+      console.log(theme.dim(`(couldn't read ${resolved}: ${(e as Error).message})`));
+    }
+  };
   // In rich mode NodeKeySource owns stdin, so we do NOT keep a persistent readline Interface (they would conflict);
   // the occasional line prompts (permission, pickers) go through ask() with a throwaway interface instead.
   const rl = richInput
@@ -271,17 +332,28 @@ async function main(): Promise<void> {
       );
       return false;
     }
+    // Awaiting-input notification: if the permission prompt sits unanswered for 6s, the user has stepped away —
+    // notify immediately (the "agent needs your assistance" moment). Cleared the instant they answer.
+    const askNotify = setTimeout(() => notifyUser(`Permission needed: ${info.toolName}`), 6_000);
+    askPending = true; // pause stall surfacing — we're waiting on the user, not the stream
+    activeClearSpin?.(); // stop the inline spinner: while the dialog is up, the animation would repaint OVER it
+    activeFooter?.clear(); // lift the pinned footer too (it resumes on the next tick after the answer)
     let choice: PermChoice;
-    if (richInput && keySource && screenImpl) {
-      const preview = typeof info.args.command === "string" ? info.args.command : undefined;
-      choice = await permissionPrompt({ keys: keySource, screen: screenImpl, theme }, { toolName: info.toolName, reason: info.reason, preview });
-    } else {
-      const reply = parseAskReply(
-        await ask(
-          `\n⚠️  Allow ${info.toolName}(${JSON.stringify(info.args)})?  [${info.reason}]  (y = once · a = always · N = no) `,
-        ),
-      );
-      choice = reply === "no" ? "deny" : reply === "always" ? "always" : "allow";
+    try {
+      if (richInput && keySource && screenImpl) {
+        const preview = typeof info.args.command === "string" ? info.args.command : undefined;
+        choice = await permissionPrompt({ keys: keySource, screen: screenImpl, theme }, { toolName: info.toolName, reason: info.reason, preview });
+      } else {
+        const reply = parseAskReply(
+          await ask(
+            `\n⚠️  Allow ${info.toolName}(${JSON.stringify(info.args)})?  [${info.reason}]  (y = once · a = always · N = no) `,
+          ),
+        );
+        choice = reply === "no" ? "deny" : reply === "always" ? "always" : "allow";
+      }
+    } finally {
+      clearTimeout(askNotify);
+      askPending = false;
     }
     if (choice === "deny") return false;
     if (choice === "always") {
@@ -301,19 +373,194 @@ async function main(): Promise<void> {
 
   // Tracks the in-flight request so Ctrl+C can abort it (and stop Ollama generating).
   let activeAbort: AbortController | null = null;
+  let activeFooter: LiveFooter | null = null; // pinned footer of the running task, so interrupt messages don't garble it
+  // Width-resize recovery kit: RESET wipes viewport + scrollback junk (a width change makes the terminal rewrap our
+  // painted rows and push stale copies into scrollback, where no erase but ED3 can reach); scrollTail then replays
+  // the recent transcript so the conversation re-flows cleanly at the new width instead of vanishing.
+  const RESET = fullResetSeq();
+  const scrollTail = new ScrollTail();
+  // In pinned mode the ring must mirror EVERYTHING on screen — a resize replay or a selection-row restore that
+  // misses lines would repaint the screen with the wrong text. Streamed turn output flows through the pinned
+  // footer's commit hook; everything else (banner, /command output, errors, bookends) goes through console.log,
+  // so tap it here. Non-interactive paths (JSON / piped) are left untouched.
+  if (pinned && stdout.isTTY && !args.json) {
+    const origLog = console.log.bind(console);
+    console.log = (...parts: unknown[]): void => {
+      scrollTail.record(parts.map((p) => (typeof p === "string" ? p : String(p))).join(" "));
+      origLog(...parts);
+    };
+  }
+  let lastAnswer = ""; // newest assistant answer — the /copy target
+  let askPending = false; // a permission prompt is open — waiting on the USER is not a stream stall
+  // Message queue: the composer stays LIVE while a turn runs — Enter queues messages, and when the model frees up
+  // every queued message is combined into ONE follow-up request (the flow the leading CLIs use). Pinned mode only
+  // (the pinned footer is what can repaint a live box under streaming output).
+  const queueEnabled = richInput && pinned && Boolean(keySource);
+  const queuedMsgs: string[] = [];
+  let qLive = ""; // the live turn-time draft; survives turn end and prefills the next composer
+  let turnActive = false; // the SESSION-LONG queue listener below only acts while a turn is actually running
+  let repaintTurnFooter: (() => void) | null = null; // the running task's footer repaint (set per turn)
+  if (queueEnabled) keySource!.start(); // session-long raw-mode holder (dialogs/prompts nest inside via depth)
+  let activeClearSpin: (() => void) | null = null; // running task's spinner-stopper, so the ask dialog owns the screen
+  let lastCancelAt = 0; // when the last Ctrl+C cancel happened (guards the Windows double-SIGINT → instant-exit)
   let exiting = false;
+  // Notify only on turns long enough that the user has likely stepped away — a fast interactive turn you're watching
+  // shouldn't beep. A PURE time check: no stdin/raw-mode manipulation (a prior focus-report approach took over stdin
+  // during the turn and could wedge the terminal — Ctrl+C/echo dead — so it was reverted for safety).
+  // Tune with QWEN_HARNESS_NOTIFY_AFTER=<seconds> (0 = notify on every turn — handy for testing); default 6s
+  // (the interaction-threshold used by the leading agent CLIs). Empty/whitespace values count as UNSET (not 0).
+  const notifyAfterRaw = process.env.QWEN_HARNESS_NOTIFY_AFTER;
+  const notifyAfterSec = notifyAfterRaw && notifyAfterRaw.trim() !== "" ? Number(notifyAfterRaw) : NaN;
+  const NOTIFY_MIN_MS = Number.isFinite(notifyAfterSec) && notifyAfterSec >= 0 ? notifyAfterSec * 1000 : 6_000;
+  let lastTurnMs = 0;
+  // Focus awareness WITHOUT touching stdin (a raw-mode focus tracker froze the terminal once — never again):
+  // on Windows we ask the OS which window is FOREGROUND and compare its pid against our own ancestor chain
+  // (WindowsTerminal/VS Code/conhost is an ancestor of this node). Foreground == our terminal → the user is
+  // looking right at us → suppress the notification. Probe failure → deliver (fail-open: a notifier's job).
+  let ancestorPids: number[] = [];
+  if (process.platform === "win32" && stdin.isTTY) {
+    const walk =
+      `$p=${process.pid}; $l=@(); for($i=0;$i -lt 12 -and $p;$i++){ $l+=$p; ` +
+      `$p=(Get-CimInstance Win32_Process -Filter \"ProcessId=$p\" -ErrorAction SilentlyContinue).ParentProcessId }; $l -join ','`;
+    try {
+      const c = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", walk], { windowsHide: true });
+      let out = "";
+      c.stdout?.on("data", (d) => (out += String(d)));
+      c.on("close", () => {
+        ancestorPids = out.trim().split(",").map((s) => Number(s)).filter((n) => Number.isFinite(n) && n > 0);
+      });
+      c.on("error", () => {});
+      c.unref();
+    } catch {
+      /* no gating — notifications simply always deliver */
+    }
+  }
+  const FG_PROBE =
+    `$sig='[DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); ` +
+    `[DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);';` +
+    `Add-Type -MemberDefinition $sig -Name U32 -Namespace W; $h=[W.U32]::GetForegroundWindow(); $p=[uint32]0; ` +
+    `[W.U32]::GetWindowThreadProcessId($h,[ref]$p) > $null; [int]$p`;
+  // One notify call fans out to every enabled channel: terminal-native escape (OSC 9/777/99 by dialect — pops an OS
+  // notification with NO spawned process; plain BEL where unsupported) + the opt-in OS toast (QWEN_HARNESS_NOTIFY=1).
+  // Suppressed entirely in json/quiet/non-TTY modes, and (on Windows) while OUR terminal is the foreground window.
+  const notifyUser = (body: string): void => {
+    if (args.json || quiet() || !stdout.isTTY) return;
+    const deliver = (): void => {
+      if (bell) stdout.write(terminalNotify(process.env, "qwen-harness", body));
+      if (desktopNotify) fireDesktopNotify("qwen-harness", body);
+    };
+    if (process.platform !== "win32" || ancestorPids.length === 0) return deliver();
+    try {
+      const c = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", FG_PROBE], { windowsHide: true });
+      let out = "";
+      c.stdout?.on("data", (d) => (out += String(d)));
+      c.on("close", () => {
+        const fg = Number(out.trim());
+        if (Number.isFinite(fg) && ancestorPids.includes(fg)) return; // you're looking at this terminal — stay quiet
+        deliver();
+      });
+      c.on("error", () => deliver());
+      c.unref();
+    } catch {
+      deliver();
+    }
+  };
   // Ctrl+C: cancel a running task (return to the prompt) or exit cleanly when idle.
   // We MUST register this on `rl` too — without a "SIGINT" listener Node's readline
   // closes the interface on Ctrl+C, which makes the next rl.question throw
   // (ERR_USE_AFTER_CLOSE) and kills the REPL. `process` covers non-TTY/piped input.
+  // When we SWALLOW a Ctrl+C (cancel/debounce), the npm wrapper above us usually dies from that same Ctrl+C and
+  // the shell prompt returns — leaving this node an ORPHAN that still reads the console. The user's next
+  // `npm start` then fights the orphan for stdin (split keystrokes, interleaved status lines). So after every
+  // swallowed SIGINT, check whether our parent is gone and exit cleanly if so.
+  const dieIfParentGone = (): void => {
+    try {
+      process.kill(process.ppid, 0); // throws when the parent (npm/shell) no longer exists
+    } catch {
+      if (stdout.isTTY) stdout.write(setTitleSeq(path.basename(ctx.cwd)));
+      console.log("\n(parent shell exited — closing this session)");
+      keySource?.stopAll();
+      process.exit(0);
+    }
+  };
+  const exitIfOrphaned = (): void => {
+    setTimeout(dieIfParentGone, 750).unref();
+  };
+  // Always-on watchdog: HOWEVER an instance gets orphaned (npm killed, wrapper crash, anything), it must never
+  // linger on the console — a lingering orphan steals keystrokes from the next instance and garbles both.
+  if (stdin.isTTY) setInterval(dieIfParentGone, 2_000).unref();
+  // And notice a dead parent the INSTANT the user interacts (not up to a watchdog tick later): the very first
+  // keystroke an orphan would have eaten instead triggers the ppid probe (a cheap syscall) and a clean exit —
+  // so the shell prompt "unfreezes" on the first keypress at worst.
+  if (keySource) {
+    let lastPpidProbe = 0;
+    keySource.onKey(() => {
+      const n = Date.now();
+      if (n - lastPpidProbe > 1_000) {
+        lastPpidProbe = n;
+        dieIfParentGone();
+      }
+    });
+  }
+  // SESSION-LONG queue listener (subscribed once — a per-turn subscribe left a dead window around turn boundaries
+  // where typed keys silently vanished). Only acts while a turn runs and no dialog owns input. Enter both queues
+  // the message AND commits a permanent "» queued:" line into the transcript (visible proof it registered).
+  if (queueEnabled && keySource) {
+    keySource.onKey((k) => {
+      if (!turnActive || askPending) return;
+      if ((k.ctrl && k.name === "c") || k.name === "escape") {
+        if (activeAbort && !activeAbort.signal.aborted) {
+          lastCancelAt = Date.now();
+          activeAbort.abort();
+          if (activeFooter) activeFooter.commit("(request cancelled)");
+          else console.log("\n(request cancelled)");
+        }
+        return;
+      }
+      if (k.name === "return" || k.name === "enter") {
+        const t = qLive.trim();
+        qLive = "";
+        if (t) {
+          queuedMsgs.push(t);
+          activeFooter?.commit(theme.dim(`» queued: ${t}`));
+        }
+        repaintTurnFooter?.();
+        return;
+      }
+      if (k.name === "backspace") {
+        qLive = qLive.slice(0, -1);
+        repaintTurnFooter?.();
+        return;
+      }
+      if (!k.ctrl && !k.meta && k.sequence.length === 1 && k.sequence >= " ") {
+        qLive += k.sequence;
+        repaintTurnFooter?.();
+      }
+    });
+    keySource.onPaste((t) => {
+      if (!turnActive || askPending) return;
+      qLive += t.replace(/\s+$/, "");
+      repaintTurnFooter?.();
+    });
+  }
   const handleInterrupt = (): void => {
     if (interruptAction(activeAbort !== null) === "cancel") {
-      activeAbort?.abort(); // a request is running → cancel it; the loop returns to the prompt
-      console.log("\n(request cancelled)");
+      lastCancelAt = Date.now();
+      activeAbort?.abort(); // a request is running → abort it (the fetch dies → Ollama stops generating server-side)
+      if (activeFooter) activeFooter.commit("(request cancelled)"); // keep the pinned footer intact
+      else console.log("\n(request cancelled)");
+      exitIfOrphaned();
+      return;
+    }
+    // Windows often delivers a SECOND SIGINT right after the cancel (and the abort teardown clears activeAbort),
+    // which would read as "idle Ctrl+C" and exit the whole app. A cancel is not an exit request — swallow it.
+    if (Date.now() - lastCancelAt < 1500) {
+      exitIfOrphaned();
       return;
     }
     if (exiting) return; // one-shot: a single Ctrl+C exits once
     exiting = true;
+    if (stdout.isTTY) stdout.write(setTitleSeq(path.basename(ctx.cwd))); // same title handoff as the normal exit
     console.log("\n(bye)");
     rl?.close();
     process.exit(0);
@@ -352,6 +599,20 @@ async function main(): Promise<void> {
 
   async function runTask(text: string): Promise<void> {
     const client = clientFor(activeModel); // resolve per task so a `/model` switch (even cloud<->local) picks the right client
+    // Checkpoints: every file mutation this task makes snapshots its pre-write state, anchored to this ask (/rewind).
+    const taskLabel = text.trim().slice(0, 60) || "(task)";
+    // Auto-title: an untitled chat takes its FIRST ask as the title (like the big CLIs) — /rename always overrides.
+    if (!session.meta.title && taskLabel !== "(task)") {
+      try {
+        const auto = taskLabel.slice(0, 48);
+        setSessionTitle(session.id, auto);
+        session.meta.title = auto;
+      } catch {
+        /* cosmetic — never block the task */
+      }
+    }
+    const taskId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`; // repeated identical asks stay distinct
+    setBeforeWriteHook((abs) => snapshotBeforeWrite(ctx.cwd, session.id, taskId, taskLabel, abs));
     const priorMessages = history.length > 0 ? history : undefined;
     const onMessage = (m: ChatMessage): void => session.appendMessage(m);
     const compaction = { numCtx: resolveModel(activeModel).numCtx, threshold: 0.75, keepRecent: 8, toolResultCap: 2000 };
@@ -368,31 +629,145 @@ async function main(): Promise<void> {
         stopSpin = null;
       }
     };
+    activeClearSpin = clearSpin; // the permission dialog stops the spinner through this
+    // Pinned mode (opt-in): keep a live footer (spinner + status) at the bottom while transcript output is COMMITTED
+    // above it (Ink-style redraw model — no scroll region). Single-agent + TTY only; the non-pinned path is unchanged.
+    const footer = pinned && !args.multi && stdout.isTTY && !args.json ? new LiveFooter(uiScreen, (t) => scrollTail.record(t)) : null;
+    activeFooter = footer; // so the SIGINT handler routes its message through the footer instead of over it
+    let tokenBuf = "";
+    let spinTick = 0;
+    let lastActivityAt = Date.now(); // stall clock starts at the REQUEST (a hang before the first token is the classic stall)
+    let toolBusy = false; // a tool is executing — its silence is not a stream stall
+    let liveToks = 0; // streamed chunks ≈ tokens (each Ollama stream chunk is ~one token) — live ↓ count in the spinner
+    let afterTools = false; // a tool result just printed — the next streamed answer text gets a blank line first
+    const idleSecs = (): number | undefined =>
+      toolBusy || askPending ? undefined : (Date.now() - lastActivityAt) / 1000;
+    const spinTimer = footer ? new ElapsedTimer(uiClock) : null;
+    let footerInterval: ReturnType<typeof setInterval> | null = null;
+    const footerStatus = (): string =>
+      formatStatusLine(
+        { model: activeModel, mode: permissions.mode, cwd: ctx.cwd, contextPct: lastContextPct, sessionId: session.id, tokensIn: sessionUsage.input, tokensOut: sessionUsage.output },
+        cols(),
+        theme,
+      );
+    let turnPaintedCols = cols(); // width the footer was last painted at — mismatch means all row math is stale
+    const drawFooterSpinner = (): void => {
+      if (askPending) return; // the permission dialog owns the screen — don't repaint the footer over it
+      if (footer && spinTimer) {
+        // SELF-HEALING width check on every repaint (spinner ticks every 100ms, so even a missed/coalesced resize
+        // event heals within a tick): full reset + transcript replay, then the footer paints fresh below it.
+        if (cols() !== turnPaintedCols) {
+          turnPaintedCols = cols();
+          stdout.write(RESET + scrollTail.replay());
+          footer.invalidate();
+        }
+        const lines: string[] = [
+          formatSpinner(
+            spinTick,
+            { verb: "working", elapsedMs: spinTimer.elapsed(), idleSecs: idleSecs(), tokens: liveToks > 0 ? liveToks : undefined },
+            theme,
+            reducedMotion,
+          ),
+        ];
+        if (queueEnabled) {
+          // The SAME framed composer as at the prompt — top rule (mode · title), live ❯ box, bottom rule — so the
+          // box never "disappears" while the model works. Queued messages live in the transcript ("» queued:").
+          const label = `${permissions.mode}${session.meta.title ? " · " + session.meta.title : ""}`;
+          lines.push(labeledRule(cols(), theme, label));
+          lines.push(theme.accent("❯ ") + qLive); // type your next ask while this one runs
+          lines.push(labeledRule(cols(), theme));
+        }
+        lines.push(footerStatus());
+        footer.set(lines);
+      }
+    };
+    const flushTokens = (): void => {
+      if (!footer) return;
+      let nl: number;
+      while ((nl = tokenBuf.indexOf("\n")) >= 0) {
+        footer.commit(tokenBuf.slice(0, nl));
+        tokenBuf = tokenBuf.slice(nl + 1);
+      }
+    };
     const onEventSingle = (e: AgentEvent): void => {
-      clearSpin();
+      lastActivityAt = Date.now(); // events are activity — reset the stall clock
+      // Between an assistant turn that CALLS tools and the tool_result, the model is silent by design.
+      if (e.type === "assistant") toolBusy = e.toolCalls.length > 0;
+      if (e.type === "tool_result" || e.type === "done") toolBusy = false;
+      if (e.type === "tool_result") afterTools = true; // next streamed text opens with a blank line
+      if (!footer) clearSpin();
       if (e.type === "context") {
         if (e.numCtx > 0) lastContextPct = e.usedTokens / e.numCtx;
         sessionUsage = addTurn(sessionUsage, e.usedTokens, e.outTokens);
-        if (quiet()) return;
+      }
+      if (args.json) {
+        console.log(renderEventJson(e)); // one JSON object per line
+        return;
+      }
+      if (e.type === "context" && quiet()) return;
+      if (footer && tokenBuf) {
+        footer.commit(tokenBuf); // flush any partial streamed line before this event
+        tokenBuf = "";
       }
       const out = renderEvent(e, { theme, cols: cols(), streaming: true, markdown: false, threshold: compaction.threshold });
-      if (e.type === "assistant") process.stdout.write("\n"); // close the live-streamed line
-      if (out) console.log(out);
+      if (!footer && e.type === "assistant") process.stdout.write("\n"); // close the live-streamed line (non-pinned)
+      if (out) {
+        // commit(out + "\n") == console.log(out): keep the pinned path's spacing IDENTICAL to the plain path
+        // (commit alone swallows the trailing blank that gives each step its breathing room)
+        if (footer) footer.commit(out + "\n");
+        else console.log(out);
+      }
     };
+    const agentStats = new Map<string, { tokens: number; done: boolean }>(); // per-agent totals for the multi-agent dashboard
     const onEventScoped = (scope: string, e: AgentEvent): void => {
+      lastActivityAt = Date.now(); // multi-agent events are activity too
       clearSpin();
       if (e.type === "context") {
         if (e.numCtx > 0) lastContextPct = e.usedTokens / e.numCtx;
         sessionUsage = addTurn(sessionUsage, e.usedTokens, e.outTokens);
-        if (quiet()) return;
+        agentStats.set(scope, { tokens: e.usedTokens + e.outTokens, done: agentStats.get(scope)?.done ?? false });
       }
+      if (e.type === "done") agentStats.set(scope, { tokens: agentStats.get(scope)?.tokens ?? 0, done: true });
+      if (args.json) {
+        console.log(JSON.stringify({ scope, ...e }));
+        return;
+      }
+      if (e.type === "context" && quiet()) return;
       const out = renderEvent(e, { theme, cols: cols(), scope, markdown: true, threshold: compaction.threshold });
       if (out) console.log(out);
     };
     const ac = new AbortController();
     activeAbort = ac;
+    const turnStart = Date.now(); // measure turn duration for the notify-when-away heuristic
+    // The SESSION-LONG queue listener (subscribed once at startup) acts only while turnActive — arm it for this
+    // turn and hand it this turn's footer repaint. Raw mode is held all session, so Ctrl+C during a turn arrives
+    // at that listener as a key (no SIGINT) — that is the cancel path in queue mode.
+    turnActive = true;
+    repaintTurnFooter = drawFooterSpinner;
+    // Release the mouse to the TERMINAL for the whole turn: native drag-selection + wheel scrolling work while
+    // output streams (when you most want to copy things). The next composer re-enables tracking for click/drag
+    // (cheap — the win32 VT-input flip is cached for the raw-mode session).
+    keySource?.disableMouse?.();
+    // Resize during a turn: handled SYNCHRONOUSLY — drawFooterSpinner's width stamp takes the full-reset + replay
+    // path when the width really changed (and dedupes the no-change events terminals fire in bursts). Debouncing
+    // was tried and REVERTED: during the quiet window the 100ms spinner tick kept repainting with stale
+    // coordinates, and the viewport-only clear could never remove the junk the drag pushed into scrollback.
+    const unsubTurnResize = uiScreen.onResize
+      ? uiScreen.onResize(() => {
+          if (!footer || !turnActive) return; // the turn already ended — the composer owns the screen now
+          drawFooterSpinner();
+        })
+      : () => {};
     try {
-      if (stdout.isTTY && !quiet()) stopSpin = runSpinner(uiScreen, theme, "thinking", uiClock); // cleared on first output
+      if (footer) {
+        drawFooterSpinner();
+        footerInterval = setInterval(() => {
+          spinTick++;
+          drawFooterSpinner();
+        }, reducedMotion ? 1000 : 100);
+      } else if (!args.json && stdout.isTTY && !quiet()) {
+        stopSpin = runSpinner(uiScreen, theme, "thinking", uiClock, reducedMotion, idleSecs); // cleared on first output
+      }
       const res = args.multi
         ? await runOrchestrator({
             task: text,
@@ -425,8 +800,21 @@ async function main(): Promise<void> {
             onAsk,
             stream: true,
             onToken: (c) => {
-              clearSpin();
-              process.stdout.write(c);
+              lastActivityAt = Date.now(); // the stream is alive — reset the stall clock
+              liveToks++; // ≈ one token per streamed chunk → live count in the footer spinner
+              if (args.json) return; // json mode: the text arrives via the assistant event, not raw tokens
+              if (afterTools) {
+                afterTools = false; // blank line between the tool steps and the streamed answer
+                if (footer) tokenBuf += "\n";
+                else process.stdout.write("\n");
+              }
+              if (footer) {
+                tokenBuf += c;
+                flushTokens(); // commit whole streamed lines above the footer
+              } else {
+                clearSpin();
+                process.stdout.write(c);
+              }
             },
             onEvent: onEventSingle,
             maxTurns: args.maxTurns ?? 25,
@@ -436,9 +824,35 @@ async function main(): Promise<void> {
             signal: ac.signal,
           });
       history = res.messages; // carry the conversation forward (and it's persisted)
+      for (let i = history.length - 1; i >= 0; i--) {
+        const msg = history[i];
+        if (msg.role === "assistant" && typeof msg.content === "string" && msg.content.trim()) {
+          lastAnswer = msg.content; // /copy target: the newest assistant answer
+          break;
+        }
+      }
+      if (args.multi && agentStats.size > 0 && !args.json && !quiet()) {
+        // end-of-run multi-agent dashboard: per-agent tokens + completed/total
+        const agents = [...agentStats].map(([label, s]) => ({ label, tokens: s.tokens, done: s.done }));
+        console.log("\n" + renderDashboard(agents, theme));
+      }
       if (res.stopReason !== "completed") console.log(`\n[stopped: ${res.stopReason}]`);
     } finally {
+      unsubTurnResize();
+      turnActive = false; // qLive (half-typed text) survives and prefills the next composer
+      repaintTurnFooter = null;
+      lastTurnMs = Date.now() - turnStart; // for the notify-when-away heuristic
       clearSpin();
+      if (footerInterval) clearInterval(footerInterval);
+      if (footer) {
+        if (tokenBuf) {
+          footer.commit(tokenBuf);
+          tokenBuf = "";
+        }
+        footer.clear(); // remove the footer; the plain composer takes over for the next prompt
+      }
+      activeFooter = null;
+      activeClearSpin = null;
       activeAbort = null;
     }
   }
@@ -612,7 +1026,8 @@ async function main(): Promise<void> {
           return true;
         }
         case "clear": {
-          if (stdout.isTTY) process.stdout.write(CURSOR.clearScreen);
+          if (stdout.isTTY) process.stdout.write(RESET); // viewport + scrollback — a real clear, not a scroll
+          scrollTail.reset(); // a later resize replay must NOT resurrect cleared content
           return true;
         }
         case "resume": {
@@ -644,6 +1059,17 @@ async function main(): Promise<void> {
             session = opened.session;
             history = opened.messages;
             console.log(theme.ok(`resumed ${session.id} (${history.length} messages)`));
+            // Session recap: where you left off, without re-reading the transcript. Secret-bearing asks stay masked
+            // here too — the paste mask is display-only, so the transcript can hold the real bytes.
+            for (let i = history.length - 1; i >= 0; i--) {
+              const m = history[i];
+              if (m.role === "user" && typeof m.content === "string" && m.content.trim()) {
+                const raw = m.content.trim();
+                const shown = looksLikeSecret(raw) ? maskSecretPreview(raw) : raw.slice(0, 100);
+                console.log(theme.dim(`  last ask: "${shown}"`));
+                break;
+              }
+            }
           } catch (e) {
             console.log(`(couldn't open: ${(e as Error).message})`);
           }
@@ -687,6 +1113,84 @@ async function main(): Promise<void> {
           await runTask(text);
           return true;
         }
+        case "image": {
+          if (!arg) {
+            console.log("usage: /image <path-to-image>");
+            return true;
+          }
+          showImage(arg);
+          return true;
+        }
+        case "rewind": {
+          const points = rewindPoints(ctx.cwd, session.id);
+          if (points.length === 0) {
+            console.log("(no file edits to rewind in this session yet)");
+            return true;
+          }
+          let seq: number | null = null;
+          if (richInput && keySource && screenImpl) {
+            const items = points.map((p) => ({ label: p.label, value: p.seq, hint: relativeTime(Date.parse(p.at), Date.now()) }));
+            seq = await runSelect(
+              { keys: keySource, screen: screenImpl, theme },
+              items,
+              "Rewind files to just BEFORE which ask? (undoes it AND everything after)",
+            );
+          } else {
+            console.log(formatPicker(points.map((p) => ({ label: p.label, badge: relativeTime(Date.parse(p.at), Date.now()) })), theme));
+            const pick = parsePick(await ask("rewind to before which? (number, blank = cancel): "), points.length);
+            seq = pick === null ? null : points[pick].seq;
+          }
+          if (seq === null) {
+            console.log("(cancelled)");
+            return true;
+          }
+          const restored = rewindTo(ctx.cwd, session.id, seq);
+          if (restored.length === 0) console.log("(nothing needed restoring)");
+          else {
+            console.log(theme.ok(`rewound ${restored.length} file(s):`));
+            for (const f of restored) console.log(theme.dim(`  ${path.relative(ctx.cwd, f) || f}`));
+            console.log(theme.dim("(files restored — the conversation itself is unchanged; /rewind again undoes this)"));
+          }
+          return true;
+        }
+        case "notify": {
+          // Diagnostic test: fire each channel RIGHT NOW, synchronously, with errors VISIBLE — no silent failures.
+          if (bell) {
+            stdout.write(terminalNotify(process.env, "qwen-harness", "Test notification"));
+            console.log(theme.dim("(bell/OSC sent)"));
+          } else console.log(theme.dim("(bell off — QWEN_HARNESS_BELL)"));
+          if (!desktopNotify) {
+            console.log("(toast off — set QWEN_HARNESS_NOTIFY=1 in .env)");
+            return true;
+          }
+          const cmdN = notifyCommand(process.platform, "qwen-harness", "Test notification — your setup works!");
+          if (!cmdN) {
+            console.log("(no desktop notifier for this platform)");
+            return true;
+          }
+          const r = spawnSync(cmdN.cmd, cmdN.args, { encoding: "utf8", windowsHide: true, timeout: 20_000 });
+          const errText = (r.stderr ?? "").trim();
+          console.log(
+            theme.dim(
+              `(toast fired: exit=${r.status ?? "timeout/killed"}${errText ? " · stderr: " + errText.slice(0, 300) : " · no errors"})`,
+            ),
+          );
+          return true;
+        }
+        case "copy": {
+          if (!lastAnswer) {
+            console.log("(nothing to copy yet — ask something first)");
+            return true;
+          }
+          if (!stdout.isTTY) {
+            console.log("(clipboard copy needs a terminal)");
+            return true;
+          }
+          const c = osc52Copy(lastAnswer, process.env);
+          stdout.write(c.seq); // OSC 52 — the terminal puts it on the system clipboard (works over SSH)
+          console.log(theme.dim(`(copied ${c.copied} chars to the clipboard${c.truncated ? " — truncated to the OSC-52 cap" : ""})`));
+          return true;
+        }
         default:
           return true;
       }
@@ -709,11 +1213,44 @@ async function main(): Promise<void> {
   }
 
   // Interactive REPL.
+  if (stdout.isTTY && !args.json) stdout.write(setTitleSeq(`qwen-harness · ${path.basename(ctx.cwd)}`)); // tab title (OSC 0)
   const modeLabel = args.multi ? `multi-agent (orch=${activeModel}, worker=${workerModel}, cap=2)` : `single (${activeModel})`;
-  console.log(theme.accent("qwen-harness") + theme.dim(`  —  ${modeLabel}  |  perms: ${permissions.mode}  |  cwd: ${ctx.cwd}`));
+  const bannerHead = theme.accent("qwen-harness") + theme.dim(`  —  ${modeLabel}  |  perms: ${permissions.mode}  |  cwd: ${ctx.cwd}`);
+  console.log(bannerHead); // the console.log tap records the banner for resize replays (pinned mode)
   console.log(theme.dim(`session: ${session.id}   (resume later:  npm start -- --resume ${session.id})`));
   console.log(theme.dim(`commands: ${commandSummary()}   (/help for details)`));
+  console.log(
+    theme.dim(
+      `input: ${pinned ? "pinned (bottom)" : richInput ? "rich" : "plain"}` +
+        (richInput && !pinned ? "   (set QWEN_HARNESS_PIN=1 to pin the composer to the bottom)" : ""),
+    ),
+  );
+  if (richInput && process.env.QWEN_HARNESS_MOUSE === "1") {
+    console.log(theme.dim("mouse: double-click moves the caret · select text with Shift+drag (plain drag works while a task runs)"));
+  }
+  if (!isOnboarded()) {
+    console.log("\n" + firstRunTips(theme) + "\n"); // one-time cheat-sheet for a brand-new user
+    markOnboarded();
+  }
+  // Under npm's Windows shim, the FIRST Ctrl+C kills the shim itself (shell prompt returns), so "cancel the
+  // request" inevitably becomes "close the app" (our orphan guard then exits cleanly). The direct launcher
+  // keeps Ctrl+C = cancel-only — point Windows users at it once per session.
+  if (process.platform === "win32" && process.env.npm_lifecycle_event) {
+    console.log(theme.dim("tip: launch with .\\qwen.cmd instead of npm start — then Ctrl+C cancels a request without closing the app"));
+  }
+  if (process.env.QWEN_HARNESS_DEBUG_INPUT === "1") {
+    console.log(theme.dim(`debug: MOUSE env=${JSON.stringify(process.env.QWEN_HARNESS_MOUSE)} rich=${richInput} pinned=${pinned}`));
+    try {
+      fs.appendFileSync(
+        path.join(harnessDir(), "input-debug.log"),
+        `MOUSEOPT readInput_will_pass=${process.env.QWEN_HARNESS_MOUSE === "1"} rich=${richInput} pinned=${pinned}\n`,
+      );
+    } catch {
+      /* diagnostics only */
+    }
+  }
   let richHistory = richInput ? loadHistorySeed() : [];
+  let cancelStreak = 0; // consecutive empty-line Ctrl+C presses (2 → exit)
   for (;;) {
     let input: string;
     try {
@@ -729,25 +1266,50 @@ async function main(): Promise<void> {
       };
       const status = formatStatusLine(statusParts, cols(), theme);
       if (richInput && keySource && screenImpl) {
+        // Composer frame: top rule carries mode + session title, ❯ prompt, bottom rule, dim status hints beneath.
+        const composerLabel = (): string =>
+          `${permissions.mode}${session.meta.title ? " · " + session.meta.title : ""}`;
         const outcome = await readInput(
           { keys: keySource, screen: screenImpl, theme },
           {
-            prompt: theme.accent("> "),
-            statusLine: status,
+            prompt: theme.accent("❯ "),
+            statusLine: labeledRule(cols(), theme, composerLabel()),
+            footerLine: labeledRule(cols(), theme) + "\n" + status,
             history: richHistory,
             files,
             onModeCycle: () => {
-              permissions.setMode(cycleMode(permissions.mode)); // Shift+Tab
-              return formatStatusLine({ ...statusParts, mode: permissions.mode }, cols(), theme);
+              permissions.setMode(cycleMode(permissions.mode)); // Shift+Tab → the top rule shows the fresh mode
+              return labeledRule(cols(), theme, composerLabel());
             },
+            mouse: process.env.QWEN_HARNESS_MOUSE === "1", // opt-in: double-click moves the caret
+            // In-app drag-selection is EXPERIMENTAL and default-off: an app can only repaint inverse-video (never
+            // the terminal's translucent native look), and its screen-mirror can't know text it didn't write
+            // (pre-launch shell output) — field verdict preferred the native paths: Shift+drag at the prompt
+            // (terminals bypass tracking when Shift is held) and plain drag while a task runs (tracking released).
+            dragSelect: pinned && process.env.QWEN_HARNESS_DRAG_SELECT === "1",
+            initialText: qLive || undefined, // half-typed draft from during the last turn
+            // Width-resize / Ctrl+B recovery. Pinned mode records the whole transcript, so it can WIPE (viewport +
+            // scrollback) and replay — junk dies, content re-flows. Non-pinned records only fragments: there the
+            // default viewport-only clear applies (scrollback survives; nothing complete exists to replay).
+            resetSeq: pinned ? RESET : undefined,
+            replayTail: pinned ? () => scrollTail.replay() : undefined,
           },
         );
+        qLive = ""; // consumed by the composer
         if (outcome.kind === "eof") break;
-        if (outcome.kind === "cancel") continue;
+        if (outcome.kind === "cancel") {
+          // Ctrl+C on an empty line: first press hints, second consecutive press exits (readline convention —
+          // otherwise rich mode has no Ctrl+C way out, and a "dead" instance left running garbles the next one).
+          if (++cancelStreak >= 2) break;
+          console.log(theme.dim("(press Ctrl+C again to exit)"));
+          continue;
+        }
+        cancelStreak = 0;
         input = outcome.text.trim();
         if (input) {
           richHistory = [input, ...richHistory.filter((h) => h !== input)].slice(0, 1000);
           saveHistory(richHistory); // rich mode bypasses readline's own history event
+          scrollTail.record(theme.accent("❯ ") + input); // the composer's `❯ message` echo, for resize replays
         }
       } else {
         console.log("\n" + status);
@@ -758,16 +1320,60 @@ async function main(): Promise<void> {
       console.log("\n(input closed — exiting)");
       break;
     }
-    const beforeIn = sessionUsage.input;
-    const beforeOut = sessionUsage.output;
-    if (!(await processInput(input))) break;
-    const dIn = sessionUsage.input - beforeIn;
-    const dOut = sessionUsage.output - beforeOut;
-    if (dIn > 0 || dOut > 0) console.log(theme.dim(`  ↑${dIn} ↓${dOut} tokens`)); // this turn
+    const runAndReport = async (line: string): Promise<boolean> => {
+      const beforeIn = sessionUsage.input;
+      const beforeOut = sessionUsage.output;
+      const alive = await processInput(line);
+      const dIn = sessionUsage.input - beforeIn;
+      const dOut = sessionUsage.output - beforeOut;
+      if (dIn > 0 || dOut > 0) {
+        console.log(""); // blank above AND below the done-line — the turn's closing bookend stands alone
+        console.log(theme.dim(`✻ done in ${formatElapsed(lastTurnMs)} · ↑${dIn} ↓${dOut} tokens`)); // this turn
+        console.log("");
+        // Notify only after a longer turn (you've likely stepped away) — don't beep on quick turns you're watching.
+        if (lastTurnMs >= NOTIFY_MIN_MS) notifyUser("Turn complete — awaiting your input");
+      }
+      // Plan mode: after the model proposes a plan (a turn that produced output), offer to APPROVE it → switch to an
+      // acting permission mode, or keep planning. Mirrors the plan → approve → act flow.
+      if (permissions.mode === "plan" && (dIn > 0 || dOut > 0)) {
+        const items = [
+          { label: "Approve — auto-accept edits", value: "acceptEdits" },
+          { label: "Approve — ask before each edit", value: "default" },
+          { label: "Keep planning", value: "plan" },
+        ];
+        let choice: string | null = "plan";
+        if (richInput && keySource && screenImpl) {
+          choice = await runSelect({ keys: keySource, screen: screenImpl, theme }, items, "Approve this plan?");
+        } else {
+          console.log(theme.dim("Approve this plan?  1) auto-accept edits   2) ask before each edit   3) keep planning"));
+          const pick = parsePick(await ask("choose (1-3, blank = keep planning): "), items.length);
+          choice = pick === null ? "plan" : items[pick].value;
+        }
+        if (choice && choice !== "plan" && isPermissionMode(choice)) {
+          permissions.setMode(choice);
+          console.log(theme.ok(`plan approved → ${choice} mode (send your go-ahead)`));
+        } else {
+          console.log(theme.dim("(still in plan mode — refine, then approve)"));
+        }
+      }
+      return alive;
+    };
+    let alive = await runAndReport(input);
+    // Drain the queue: everything typed+Entered while the turn ran is COMBINED into one follow-up request
+    // (multiple queued asks → one message), exactly the take-them-together flow the user expects.
+    let drainGuard = 0;
+    while (alive && queuedMsgs.length > 0 && drainGuard++ < 20) {
+      const combined = queuedMsgs.splice(0, queuedMsgs.length).join("\n");
+      console.log(theme.accent("❯ ") + combined.split("\n").join("\n  ") + theme.dim("   (queued)"));
+      richHistory = [combined, ...richHistory.filter((h) => h !== combined)].slice(0, 1000);
+      alive = await runAndReport(combined);
+    }
+    if (!alive) break;
   }
   if (sessionUsage.turns > 0) console.log(theme.dim("usage this session: " + formatUsage(sessionUsage)));
+  if (stdout.isTTY && !args.json) stdout.write(setTitleSeq(path.basename(ctx.cwd))); // hand the tab title back (best-effort — no portable read-back)
   console.log(theme.dim("(bye)"));
-  keySource?.stop(); // restore cooked mode + drop the keypress listener
+  keySource?.stopAll(); // force-release raw mode past any session-long holder (queue mode)
   rl?.close();
   // Rich mode leaves stdin raw + resumed (NodeKeySource never pauses it), so main() returning isn't enough to end the
   // process — force a clean exit so /exit and Ctrl+D (EOF) actually quit. Plain mode exits fine via rl.close().

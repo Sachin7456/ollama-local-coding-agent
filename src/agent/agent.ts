@@ -82,8 +82,12 @@ const MAX_CONSECUTIVE_NUDGES = 1; // one reminder when a turn stalls; resets on 
 const NO_ACTION_NUDGE =
   "You did not call a tool or give an answer. Either call a tool now to do the work, or give your final answer.";
 
+// Intent markers, SENTENCE-INITIAL only. "Let me read X" / "Please read X" opening a sentence is a deferred ACTION
+// (small models narrate instead of acting — the nudge below exists for exactly them). But the same words mid-sentence
+// are usually a CONDITIONAL OFFER in normal chat ("give me a path and I'll read it") — nudging/warning on those was a
+// field false-positive. Capability statements ("I can read/write files") stay excluded ("i can/could" removed earlier).
 const NARRATION_RE =
-  /\b(?:please|kindly|can you|could you|would you|let me|let['']s|i['']ll|i will|i['']m going to|i am going to|i can|i could|next,? i|we (?:can|could|should|need to|will))\b[^.\n]{0,40}?\b(?:read|re-?read|open|view|look at|check|inspect|examine|run|execute|search|grep|find|locate|list|cat|show|display|edit|write|create|modify|use the|call the|invoke)\b/i;
+  /(?:^|[.!?]\s+|\n)\s*(?:please|kindly|can you|could you|would you|let me|let['']s|i['']ll|i will|i['']m going to|i am going to|next,? i|we (?:should|need to|will))\b[^.\n]{0,40}?\b(?:read|re-?read|open|view|look at|check|inspect|examine|run|execute|search|grep|find|locate|list|cat|show|display|edit|write|create|modify|use the|call the|invoke)\b/i;
 const NARRATION_NUDGE =
   'Do not describe the action or ask me to do it — emit the tool call yourself now, as JSON: {"name":"read_file","arguments":{"path":"<path>"}}. If the task is already done, give your 1-2 sentence final answer.';
 const MAX_CONSECUTIVE_REPEATS = 2; // the 3rd identical tool-call turn in a row = a stuck loop -> stop
@@ -208,8 +212,9 @@ export async function runAgent(opts: RunAgentOptions): Promise<AgentResult> {
       // loop; a genuine short answer (no action phrasing) still terminates immediately.
       const empty = assistantText.trim().length === 0;
       const narrated = !empty && NARRATION_RE.test(assistantText);
-      // HW: the model trying to "use" a tool in TEXT — narration, or a fake tool-protocol tag (e.g. <tool_output>,
-      // which recoverToolCallsFromContent can't turn into a real call). A signal the endpoint may be ignoring tools.
+      // HW: the model trying to "use" a tool in TEXT — sentence-initial narration (small models narrate instead of
+      // acting — the classic tool-incapable pattern) or a fake protocol tag (an endpoint that stripped `tools`).
+      // Polite mid-sentence offers no longer count because NARRATION_RE is sentence-initial (field false-positive).
       if (narrated || /<tool_call|<tool_output|<function_call/i.test(assistantText)) sawAttemptedToolUse = true;
       if ((empty || narrated) && consecutiveNudges < MAX_CONSECUTIVE_NUDGES) {
         if (turn < maxTurns) {

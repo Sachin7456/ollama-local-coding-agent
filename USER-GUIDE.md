@@ -272,6 +272,23 @@ Your notes are a short shopping / reminder list.
 To **cancel a running task**, press **Ctrl+C** — it stops the request and brings you back to
 the prompt. To leave, type `/exit` (or press Ctrl+C at an empty prompt, or Ctrl+D).
 
+### Using the mouse (optional)
+
+Set `QWEN_HARNESS_MOUSE=1` (for example in your `.env`) and restart. Works on Linux, macOS,
+and modern Windows consoles (Windows Terminal, VS Code). Then:
+
+- **Double-click** anywhere in your typed line → the cursor jumps there. A single click does
+  nothing on purpose, so a stray click never moves your cursor.
+- **Selecting & copying text** stays exactly the terminal's own (the familiar translucent
+  highlight), with one thing to know:
+  - **While a task is running** — just **drag normally**. The mouse belongs to the terminal
+    during turns, so selection and wheel-scrolling behave like always.
+  - **At the prompt** — hold **Shift while dragging** (`Shift+drag`), then copy as usual
+    (Ctrl+Shift+C or right-click). Terminals reserve plain drag for the app while a mouse
+    mode is active; Shift is the universal "let me select natively" key.
+- A one-line reminder of these gestures is printed at startup whenever the mouse is enabled.
+- If the screen ever looks untidy, **Ctrl+B** (or Ctrl+L) redraws it clean.
+
 ---
 
 ## 6. Staying in control: permission prompts
@@ -457,6 +474,10 @@ then exits.
 | (in chat) list chats | `/sessions` |
 | (in chat) start fresh | `/new` |
 | (in chat) quit | `/exit` |
+| Mouse: move the cursor | double-click in your line (`QWEN_HARNESS_MOUSE=1`) |
+| Mouse: select text at the prompt | **Shift+drag**, then Ctrl+Shift+C |
+| Mouse: select text while a task runs | drag normally (native selection) |
+| Redraw an untidy screen | **Ctrl+B** (or Ctrl+L) |
 
 ---
 

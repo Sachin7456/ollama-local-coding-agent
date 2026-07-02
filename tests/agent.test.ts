@@ -436,6 +436,29 @@ test("plain prose with no tool call is still accepted as the final answer (no nu
   }
 });
 
+test("a capability greeting ('I can read/write files…') is a FINAL answer, not narration — no nudge", async () => {
+  const m = await scriptedModel(() => ({
+    content: "Hello! I can read/write files, search code, and run shell commands. What would you like me to work on?",
+  }));
+  try {
+    const res = await runAgent({
+      client: m.client,
+      registry: createDefaultRegistry(),
+      permissions: createDefaultPermissions("default"),
+      ctx: { cwd: process.cwd() },
+      model: "qwen2.5-coder:7b",
+      systemPrompt: "sys",
+      userMessage: "hellow",
+      maxTurns: 5,
+    });
+    assert.equal(res.turns, 1, "greeting accepted as the final answer in one turn");
+    assert.match(res.text, /What would you like/);
+    assert.ok(!res.messages.some((msg) => msg.role === "user" && /emit the tool call/i.test(String(msg.content))), "no narration nudge injected");
+  } finally {
+    await m.close();
+  }
+});
+
 test("narration (text describing a tool action, no call) is nudged once, then the model acts", async () => {
   // turn 0: narrate instead of calling; turn 1: actually call read_file; turn 2: final answer.
   const m = await scriptedModel((i) => {
@@ -934,9 +957,11 @@ test("C1: emits a context event (usedTokens + numCtx) after each generation when
   }
 });
 
-test("HW: warns once when tools are offered but the model only narrates (endpoint ignoring tools)", async () => {
-  // Model narrates every turn, never emits a real tool call — like a /v1 endpoint that strips the tools param.
-  const m = await scriptedModel(() => ({ content: "Let me read the file config.ts to find the answer." }));
+test("HW: warns once when the model speaks the tool PROTOCOL as text (endpoint ignoring tools)", async () => {
+  // The model emits a fake protocol tag instead of a real structured call — the hard signal that the endpoint
+  // stripped the tools parameter. (Mere narration must NOT warn — see the no-warning test below.)
+  // NOTE: a parseable <tool_call> JSON gets RECOVERED into a real call (good!) — use the unrecoverable tag.
+  const m = await scriptedModel(() => ({ content: "<tool_output>pretending read_file already ran: (empty)</tool_output>" }));
   try {
     const events: any[] = [];
     await runAgent({
@@ -948,6 +973,38 @@ test("HW: warns once when tools are offered but the model only narrates (endpoin
     assert.equal(warnings.length, 1); // exactly one (latched), not per-turn
     assert.equal(warnings[0].code, "tools_ignored");
     assert.match(warnings[0].message, /no tool calls/i);
+  } finally {
+    await m.close();
+  }
+});
+
+test("HW: sentence-initial narration all run (small model narrating instead of acting) still warns", async () => {
+  const m = await scriptedModel(() => ({ content: "Let me read the file config.ts to find the answer." }));
+  try {
+    const events: any[] = [];
+    await runAgent({
+      client: m.client, registry: createDefaultRegistry(), permissions: createDefaultPermissions("default"),
+      ctx: { cwd: tmp }, userMessage: "find the files with open issues", model: "qwen2.5-coder:7b", maxTurns: 2,
+      onEvent: (e) => events.push(e),
+    });
+    const warnings = events.filter((e) => e.type === "warning" && e.code === "tools_ignored");
+    assert.equal(warnings.length, 1, "narrate-only run keeps the tool-capability hint");
+  } finally {
+    await m.close();
+  }
+});
+
+test("HW: plain narration / a polite offer does NOT raise the tools-ignored warning (field false-positive)", async () => {
+  // "…I'll read it right away" after a chat answer is conversational style, not an endpoint problem.
+  const m = await scriptedModel(() => ({ content: "Give me a path and I'll read the file right away." }));
+  try {
+    const events: any[] = [];
+    await runAgent({
+      client: m.client, registry: createDefaultRegistry(), permissions: createDefaultPermissions("default"),
+      ctx: { cwd: tmp }, userMessage: "tell me about yourself", model: "qwen2.5-coder:7b", maxTurns: 2,
+      onEvent: (e) => events.push(e),
+    });
+    assert.equal(events.filter((e) => e.type === "warning" && e.code === "tools_ignored").length, 0);
   } finally {
     await m.close();
   }

@@ -19,6 +19,11 @@ export interface RenderCtx {
   threshold?: number;
 }
 
+/** One JSON object per agent event (for `--output-format json` / scripts / piping). PURE. */
+export function renderEventJson(e: AgentEvent): string {
+  return JSON.stringify(e);
+}
+
 export function renderEvent(e: AgentEvent, ctx: RenderCtx): string {
   const t = ctx.theme ?? makeTheme(false);
   const prefix = ctx.scope && ctx.scope !== "orchestrator" ? `[${ctx.scope}] ` : "";
@@ -26,7 +31,8 @@ export function renderEvent(e: AgentEvent, ctx: RenderCtx): string {
 
   if (e.type === "assistant") {
     if (e.toolCalls.length > 0) {
-      return pfx(e.toolCalls.map((c) => t.tool(`  → ${c.function.name}(${JSON.stringify(c.function.arguments)})`)).join("\n"));
+      // leading blank: every step block breathes (results carry a trailing blank too — generous, readable air)
+      return pfx("\n" + e.toolCalls.map((c) => t.tool(`  → ${c.function.name}(${JSON.stringify(c.function.arguments)})`)).join("\n"));
     }
     if (ctx.streaming) return ""; // text already streamed live
     const text = e.text.trim();
@@ -34,20 +40,37 @@ export function renderEvent(e: AgentEvent, ctx: RenderCtx): string {
     return pfx("\n" + (ctx.markdown ? renderMarkdown(text, t, ctx.cols) : t.assistant(text)));
   }
   if (e.type === "tool_result") {
-    // a `● <tool>(path)  +A -R` block from write/edit/multi_edit → numbered, colorized file diff
+    // a task checklist → show it multi-line, colored by glyph (✓ done / ▶ current / ☐ pending)
+    if (e.tool === "todo_write" && !e.content.startsWith("Error")) {
+      return pfx(
+        e.content
+          .split("\n")
+          .map((l) => (l.includes("✓") ? t.ok(l) : l.includes("▶") ? t.accent(l) : t.dim(l)))
+          .join("\n"),
+      );
+    }
+    // a `● <tool>(path)  +A -R` block from write/edit/multi_edit → numbered, colorized file diff, COLLAPSED for a
+    // clean transcript: header + the first few lines + a dim "… +N lines" (the model still gets the full detail —
+    // this trim is display-only). Click-to-expand needs the fullscreen viewport (future work).
     const gi = e.content.startsWith("● ") ? 0 : e.content.indexOf("\n● ");
     if (gi >= 0) {
-      const summary = e.content.slice(0, gi).trim();
-      const pre = summary ? pfx(t.toolResult(`  ↳ [${e.decision}] ${summary}`)) + "\n" : "";
-      return pre + renderFileDiff(e.content.slice(gi === 0 ? 0 : gi + 1), t);
+      // the diff header (● tool(path) +N -N) already says everything — the "Wrote N bytes" pre-summary is noise
+      const pre = "";
+      const rendered = renderFileDiff(e.content.slice(gi === 0 ? 0 : gi + 1), t).split("\n");
+      const SHOW = 7; // header + 6 diff lines
+      const body =
+        rendered.length > SHOW + 1
+          ? [...rendered.slice(0, SHOW), t.dim(`  … +${rendered.length - SHOW} lines`)].join("\n")
+          : rendered.join("\n");
+      return pre + body + "\n"; // trailing blank: each step gets breathing room in the transcript
     }
     if (looksLikeDiff(e.content)) {
       const { added, removed } = diffStats(e.content); // a +N -N summary above a raw unified diff (e.g. `git diff`)
-      return pfx(t.dim(`  ↳ ${e.tool} `) + formatDiffStat(added, removed, t) + "\n" + renderDiff(e.content, t));
+      return pfx(t.dim(`  ↳ ${e.tool} `) + formatDiffStat(added, removed, t) + "\n" + renderDiff(e.content, t)) + "\n";
     }
     const oneLine = e.content.replace(/\s+/g, " ");
     const room = Math.max(20, ctx.cols - 24);
-    return pfx(t.toolResult(`  ↳ [${e.decision}] ${e.tool}: ${truncateToWidth(oneLine, room)}`));
+    return pfx(t.toolResult(`  ↳ [${e.decision}] ${e.tool}: ${truncateToWidth(oneLine, room)}`)) + "\n";
   }
   if (e.type === "compaction") {
     const trimmed = e.truncatedChars ? `, trimmed ${e.truncatedChars} chars` : "";

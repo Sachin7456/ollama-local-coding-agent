@@ -33,3 +33,9 @@ test("wrap: greedy word-wrap to cols, preserves newlines, hard-breaks long token
   const hard = wrap("abcdefghij", 4); // one token longer than cols
   for (const line of hard.split("\n")) assert.ok(stringWidth(line) <= 4);
 });
+
+test("hourglass/AV symbols count 2 cells (footer height desync regression)", () => {
+  assert.equal(stringWidth("⏳"), 2); // hourglass — terminals render it wide
+  assert.equal(stringWidth("⌚"), 2); // watch
+  assert.equal(stringWidth("❯"), 1); // ❯ prompt stays narrow
+});

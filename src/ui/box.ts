@@ -28,3 +28,13 @@ export function searchBox(query: string, width: number, theme: Theme = makeTheme
   const body = query ? `⌕ ${query}` : `⌕ ${theme.dim("Search…")}`;
   return roundBox(body, width, theme);
 }
+
+/** A dim horizontal rule, optionally carrying a right-aligned label: `──────── my session ──`. Pure. */
+export function labeledRule(cols: number, theme: Theme = makeTheme(false), label = ""): string {
+  const w = Math.max(8, cols - 1);
+  const tag = label.trim();
+  if (!tag) return theme.dim(H.repeat(w));
+  const tail = ` ${tag} ${H.repeat(2)}`;
+  const lead = Math.max(2, w - stringWidth(tail));
+  return theme.dim(H.repeat(lead)) + theme.dim(` ${tag} ${H.repeat(2)}`);
+}

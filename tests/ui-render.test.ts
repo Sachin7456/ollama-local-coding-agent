@@ -2,10 +2,18 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { renderEvent, type RenderCtx } from "../src/ui/render.ts";
+import { renderEvent, renderEventJson, type RenderCtx } from "../src/ui/render.ts";
 import { makeTheme } from "../src/ui/theme.ts";
 
 const CTX: RenderCtx = { theme: makeTheme(false), cols: 80, markdown: true };
+
+test("renderEventJson: one JSON object per event (--output-format json)", () => {
+  const s = renderEventJson({ type: "done", reason: "model returned a final answer", turns: 2 });
+  const o = JSON.parse(s);
+  assert.equal(o.type, "done");
+  assert.equal(o.turns, 2);
+  assert.equal(JSON.parse(renderEventJson({ type: "tool_result", tool: "grep", decision: "allow", content: "x", turn: 1 })).tool, "grep");
+});
 
 test("assistant: markdown text (non-stream); tool calls; nothing while streaming", () => {
   assert.ok(renderEvent({ type: "assistant", text: "**hi** there", toolCalls: [], turn: 1 }, CTX).includes("hi there"));

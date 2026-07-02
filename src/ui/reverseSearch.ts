@@ -43,11 +43,17 @@ function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** One-line overlay: `(reverse-search)`query`: <match with the query highlighted>`. */
-export function renderSearch(s: SearchState, history: string[], theme: Theme = makeTheme(false)): string {
+/** One-line overlay: `(reverse-search)`query`: <match with the query highlighted>`. `hint` appends the key legend. */
+export function renderSearch(
+  s: SearchState,
+  history: string[],
+  theme: Theme = makeTheme(false),
+  hint = false,
+): string {
   const m = matches(history, s.query);
   const cur = m[s.index] ?? "";
   const shown = s.query && cur ? cur.replace(new RegExp(escapeRe(s.query), "gi"), (x) => theme.accent(x)) : cur;
   const count = m.length ? theme.dim(` [${s.index + 1}/${m.length}]`) : theme.dim(" (no match)");
-  return theme.dim(`(reverse-search)\`${s.query}\`: `) + shown + count;
+  const legend = hint ? theme.dim("  ·  ⏎ accept · ^R next · esc cancel") : "";
+  return theme.dim(`(reverse-search)\`${s.query}\`: `) + shown + count + legend;
 }

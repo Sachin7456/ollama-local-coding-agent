@@ -2,7 +2,15 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spinnerFrame, formatElapsed, formatSpinner, ElapsedTimer, SPINNER_FRAMES } from "../src/ui/spinner.ts";
+import {
+  spinnerFrame,
+  formatElapsed,
+  formatSpinner,
+  ElapsedTimer,
+  SPINNER_FRAMES,
+  STATIC_FRAME,
+  prefersReducedMotion,
+} from "../src/ui/spinner.ts";
 import { makeTheme } from "../src/ui/theme.ts";
 import type { Clock } from "../src/ui/io.ts";
 
@@ -22,6 +30,21 @@ test("formatSpinner shows verb + elapsed; themed adds ANSI", () => {
   const plain = formatSpinner(0, line, makeTheme(false));
   assert.ok(plain.includes("thinking") && plain.includes("3s") && plain.includes("42 tok"));
   assert.ok(formatSpinner(0, line, makeTheme(true)).includes("\x1b["));
+});
+
+test("prefersReducedMotion: env-gated", () => {
+  assert.equal(prefersReducedMotion({}), false);
+  assert.equal(prefersReducedMotion({ QWEN_HARNESS_REDUCED_MOTION: "1" }), true);
+  assert.equal(prefersReducedMotion({ NO_MOTION: "1" }), true);
+  assert.equal(prefersReducedMotion({ QWEN_HARNESS_REDUCED_MOTION: "0" }), false);
+});
+
+test("formatSpinner: reduced motion uses a static glyph, not a spin frame", () => {
+  const line = { verb: "thinking", elapsedMs: 1000 };
+  const reduced = formatSpinner(3, line, makeTheme(false), true);
+  assert.ok(reduced.startsWith(STATIC_FRAME));
+  const animated = formatSpinner(3, line, makeTheme(false), false);
+  assert.ok(animated.startsWith(spinnerFrame(3)) && !animated.startsWith(STATIC_FRAME));
 });
 
 test("ElapsedTimer excludes paused time", () => {

@@ -88,18 +88,66 @@ export function formatFileDiff(pathLabel: string, tool: string, d: FileDiff): st
   return [head, ...body].join("\n");
 }
 
-/** Colorize a formatFileDiff() block for the terminal (header accent, + green, - red, context/gap dim). */
+/**
+ * Word-level refinement bounds for a changed line pair: the shared prefix length and the shared suffix length
+ * (never overlapping the prefix). The middle is what actually changed. The classic cheap-and-safe technique used
+ * by git's diff-highlight — no token diff, so it never fragments. Pure → testable.
+ */
+export function commonEnds(a: string, b: string): { pre: number; suf: number } {
+  const max = Math.min(a.length, b.length);
+  let pre = 0;
+  while (pre < max && a[pre] === b[pre]) pre++;
+  let suf = 0;
+  while (suf < max - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
+  return { pre, suf };
+}
+
+/** Style one paired line's content: shared ends in the base color, the changed middle in reverse-video. */
+function emphasizeMid(content: string, pre: number, suf: number, base: (s: string) => string, theme: Theme): string {
+  const mid = content.slice(pre, content.length - suf);
+  if (!mid || (pre === 0 && suf === 0)) return base(content); // whole line differs → no highlight (diff-highlight rule)
+  return base(content.slice(0, pre)) + theme.inverse(base(mid)) + base(content.slice(content.length - suf));
+}
+
+const DIFF_LINE_RE = /^(\s*\d*\s)([+\-])(\s)(.*)$/;
+
+/** Colorize a formatFileDiff() block: header accent, + green, - red, context dim, and WORD-LEVEL reverse-video
+ *  highlights when a run of removed lines is followed by an equal run of added lines (paired by position). */
 export function renderFileDiff(text: string, theme: Theme = makeTheme(false)): string {
-  return text
-    .split("\n")
+  const lines = text.split("\n");
+  // Pair equal-count -/+ runs by position → per-line {pre,suf} refinement bounds.
+  const bounds = new Map<number, { pre: number; suf: number }>();
+  for (let i = 1; i < lines.length; i++) {
+    const del: number[] = [];
+    while (i < lines.length && DIFF_LINE_RE.exec(lines[i])?.[2] === "-") del.push(i++);
+    if (del.length === 0) continue;
+    const add: number[] = [];
+    let j = i;
+    while (j < lines.length && DIFF_LINE_RE.exec(lines[j])?.[2] === "+") add.push(j++);
+    if (add.length === del.length) {
+      for (let k = 0; k < del.length; k++) {
+        const a = DIFF_LINE_RE.exec(lines[del[k]])![4];
+        const b = DIFF_LINE_RE.exec(lines[add[k]])![4];
+        const e = commonEnds(a, b);
+        bounds.set(del[k], e);
+        bounds.set(add[k], e);
+      }
+    }
+    i = j - 1;
+  }
+  return lines
     .map((line, idx) => {
       if (idx === 0 && line.startsWith("● ")) {
         const h = line.match(/^(● .*?\))\s+\+(\d+) -(\d+)\s*$/);
         return h ? `${theme.accent(h[1])}  ${theme.diffAdd("+" + h[2])} ${theme.diffDel("-" + h[3])}` : theme.accent(line);
       }
-      const mm = line.match(/^(\s*\d*)\s([+\-])\s/);
-      if (mm && mm[2] === "+") return theme.diffAdd(line);
-      if (mm && mm[2] === "-") return theme.diffDel(line);
+      const mm = DIFF_LINE_RE.exec(line);
+      if (mm && (mm[2] === "+" || mm[2] === "-")) {
+        const base = mm[2] === "+" ? theme.diffAdd : theme.diffDel;
+        const e = bounds.get(idx);
+        if (e && theme.enabled) return base(mm[1] + mm[2] + mm[3]) + emphasizeMid(mm[4], e.pre, e.suf, base, theme);
+        return base(line);
+      }
       return theme.dim(line);
     })
     .join("\n");

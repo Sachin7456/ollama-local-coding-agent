@@ -8,11 +8,13 @@ import { readInput } from "../src/ui/inputController.ts";
 import { permissionPrompt } from "../src/ui/permissionPrompt.ts";
 import { runSelect } from "../src/ui/runSelect.ts";
 import type { Key, KeySource, Screen } from "../src/ui/io.ts";
+import type { MouseEvent } from "../src/ui/mouse.ts";
 import { themeFor } from "../src/ui/theme.ts";
 
 class FakeKeySource implements KeySource {
   private keyHandlers = new Set<(k: Key) => void>();
   private pasteHandlers = new Set<(t: string) => void>();
+  private mouseHandlers = new Set<(e: MouseEvent) => void>();
   onKey(h: (k: Key) => void): () => void {
     this.keyHandlers.add(h);
     return () => this.keyHandlers.delete(h);
@@ -21,6 +23,12 @@ class FakeKeySource implements KeySource {
     this.pasteHandlers.add(h);
     return () => this.pasteHandlers.delete(h);
   }
+  onMouse(h: (e: MouseEvent) => void): () => void {
+    this.mouseHandlers.add(h);
+    return () => this.mouseHandlers.delete(h);
+  }
+  enableMouse(): void {}
+  disableMouse(): void {}
   start(): void {}
   stop(): void {}
   emit(k: Partial<Key>): void {
@@ -32,6 +40,10 @@ class FakeKeySource implements KeySource {
   }
   paste(t: string): void {
     for (const h of [...this.pasteHandlers]) h(t);
+  }
+  mouse(e: Partial<MouseEvent>): void {
+    const ev: MouseEvent = { button: 0, x: 0, y: 0, pressed: true, motion: false, ...e };
+    for (const h of [...this.mouseHandlers]) h(ev);
   }
 }
 
@@ -48,8 +60,31 @@ class FakeScreen implements Screen {
   }
   clearBelow(): void {}
   up(): void {}
+  moveCursor(): void {}
+  cursorTo(): void {}
+  place(): void {}
+  scrollRegion(): void {}
+  resetRegion(): void {}
+  clearDown(): void {}
+  clearLine(): void {}
+  beginSync(): void {}
+  endSync(): void {}
   hideCursor(): void {}
   showCursor(): void {}
+}
+
+class ResizableFakeScreen extends FakeScreen {
+  cols = 80;
+  resizeHandler: (() => void) | null = null;
+  columns(): number {
+    return this.cols;
+  }
+  onResize(h: () => void): () => void {
+    this.resizeHandler = h;
+    return () => {
+      this.resizeHandler = null;
+    };
+  }
 }
 
 const theme = themeFor("never");
@@ -76,6 +111,22 @@ test("Ctrl+C cancels; Ctrl+D on empty buffer is EOF", async () => {
   assert.deepEqual(await eof, { kind: "eof" });
 });
 
+test("Ctrl+C on a non-empty line CLEARS it (readline convention); second Ctrl+C cancels", async () => {
+  const { p } = run((k) => {
+    k.type("draft text");
+    k.emit({ name: "c", ctrl: true }); // clears the buffer — must NOT cancel yet
+    k.type("hello");
+    k.emit({ name: "return" });
+  });
+  assert.deepEqual(await p, { kind: "submit", text: "hello" }); // the draft is gone, new text submits
+  const { p: two } = run((k) => {
+    k.type("x");
+    k.emit({ name: "c", ctrl: true }); // clear
+    k.emit({ name: "c", ctrl: true }); // now empty → cancel
+  });
+  assert.deepEqual(await two, { kind: "cancel" });
+});
+
 test("a large paste collapses to a placeholder and expands back on submit", async () => {
   const big = "L1\nL2\nL3\nL4\nL5\nL6";
   const { p, screen } = run((k) => {
@@ -84,6 +135,143 @@ test("a large paste collapses to a placeholder and expands back on submit", asyn
   });
   assert.match(screen.out, /\[Pasted text #1 \+6 lines\]/); // placeholder was rendered
   assert.deepEqual(await p, { kind: "submit", text: big }); // expanded on submit
+});
+
+test("Esc-Esc clears a non-empty line; Ctrl+S stashes/unstashes; Ctrl+L repaints", async () => {
+  const { p } = run((k) => {
+    k.type("draft");
+    k.emit({ name: "escape" });
+    k.emit({ name: "escape" }); // double-Esc → clear
+    k.type("real");
+    k.emit({ name: "return" });
+  });
+  assert.deepEqual(await p, { kind: "submit", text: "real" });
+  const { p: st } = run((k) => {
+    k.type("parked");
+    k.emit({ name: "s", ctrl: true }); // stash → buffer empty
+    k.emit({ name: "s", ctrl: true }); // unstash → "parked" back
+    k.emit({ name: "return" });
+  });
+  assert.deepEqual(await st, { kind: "submit", text: "parked" });
+  const { p: cl, screen } = run((k) => {
+    k.type("x");
+    k.emit({ name: "l", ctrl: true }); // clear screen + repaint
+    k.emit({ name: "return" });
+  });
+  assert.deepEqual(await cl, { kind: "submit", text: "x" });
+  assert.ok(screen.out.includes("\x1b[2J"), "Ctrl+L cleared the screen");
+});
+
+test("width change self-heals: full reset + transcript replay + repaint (resize event, missed event, Ctrl+B)", async () => {
+  const keys = new FakeKeySource();
+  const screen = new ResizableFakeScreen();
+  const p = readInput(
+    { keys, screen, theme },
+    { prompt: "> ", history: [], files: () => [], resetSeq: "<RESET>", replayTail: () => "<TAIL>\n" },
+  );
+  keys.type("abc");
+  // 1) a real resize event: width changed → reset + replay + repaint with the buffer intact
+  screen.out = "";
+  screen.cols = 60;
+  screen.resizeHandler?.();
+  assert.ok(screen.out.includes("<RESET>"), "resize wrote the full reset");
+  assert.ok(screen.out.includes("<TAIL>"), "resize replayed the transcript tail");
+  assert.ok(screen.out.includes("abc"), "composer repainted with the buffer intact");
+  // 2) a MISSED resize event: the width changes silently — the next keystroke's paint must still heal
+  screen.out = "";
+  screen.cols = 40;
+  keys.type("d");
+  assert.ok(screen.out.includes("<RESET>"), "self-healed on the next paint without any resize event");
+  // 3) same-width events are cheap repaints, never resets
+  screen.out = "";
+  screen.resizeHandler?.();
+  assert.ok(!screen.out.includes("<RESET>"), "no reset when the width did not change");
+  // 4) Ctrl+B = manual clean slate: reset + replay even at an unchanged width
+  screen.out = "";
+  keys.emit({ name: "b", ctrl: true });
+  assert.ok(screen.out.includes("<RESET>") && screen.out.includes("<TAIL>"), "Ctrl+B forced the clean slate");
+  keys.emit({ name: "return" });
+  assert.deepEqual(await p, { kind: "submit", text: "abcd" });
+});
+
+test("mouse: single click does NOT move the caret; a DOUBLE-click does", async () => {
+  const keys = new FakeKeySource();
+  const screen = new FakeScreen();
+  const p = readInput({ keys, screen, theme }, { prompt: "> ", history: [], files: () => [], mouse: true, nowFn: () => 1000 });
+  keys.type("hello");
+  // frame = 1 row → its top row is the last screen row (bottom-anchored math) → clicks land at y=23
+  keys.mouse({ x: 4, y: 23, pressed: true }); // single click...
+  keys.mouse({ x: 4, y: 23, pressed: false });
+  keys.type("X"); // ...caret stayed at the end
+  keys.mouse({ x: 6, y: 23, pressed: true }); // double-click (two presses, same spot)
+  keys.mouse({ x: 6, y: 23, pressed: false });
+  keys.mouse({ x: 6, y: 23, pressed: true });
+  keys.mouse({ x: 6, y: 23, pressed: false });
+  keys.type("Y"); // caret moved to column 6 → text index 4 (prompt "> " is 2 cells)
+  keys.emit({ name: "return" });
+  assert.deepEqual(await p, { kind: "submit", text: "hellYoX" });
+});
+
+test("mouse: press+drag paints an inverse highlight and copies the selection on release (OSC 52)", async () => {
+  const keys = new FakeKeySource();
+  const screen = new FakeScreen();
+  let t = 0;
+  const p = readInput(
+    { keys, screen, theme },
+    { prompt: "> ", history: [], files: () => [], mouse: true, dragSelect: true, replayTail: () => "alpha beta\n", nowFn: () => (t += 1000) },
+  );
+  keys.type("hi");
+  // the first drag motion SNAPS the screen (clean slate + replay + frame) and models THAT layout: content starts
+  // at the top → row 0 = "alpha beta" (transcript tail), row 1 = "> hi" (composer frame), rest padded blank
+  keys.mouse({ x: 0, y: 0, pressed: true }); // press = arm
+  keys.mouse({ x: 4, y: 0, pressed: true, motion: true }); // drag across "alpha" (snap happens here)
+  screen.out = "";
+  keys.mouse({ x: 4, y: 0, pressed: true, motion: true }); // one more motion (repaint path)
+  assert.ok(screen.out.includes("\x1b[7m"), "highlight painted in inverse video");
+  keys.mouse({ x: 4, y: 0, pressed: true, button: 2 }); // stray right-button press mid-drag...
+  keys.mouse({ x: 4, y: 0, pressed: false, button: 2 }); // ...and its release must NOT end the drag
+  assert.ok(!screen.out.includes("]52;"), "right-button release did not fire the copy");
+  keys.mouse({ x: 4, y: 0, pressed: false }); // LEFT release = copy + immediate highlight clear (row restore)
+  assert.ok(screen.out.includes("]52;"), "OSC 52 copy emitted");
+  assert.ok(screen.out.includes(Buffer.from("alpha", "utf8").toString("base64")), "copied exactly the dragged text");
+  assert.ok(screen.out.includes("selection → clipboard, 5 chars"), "hint shown");
+  assert.ok(screen.out.includes("alpha beta"), "highlighted row restored from the row model on release");
+  assert.ok(!screen.out.includes("\x1b[2J"), "no screen wipe to clear the highlight (rows restored in place)");
+  keys.type("z");
+  keys.emit({ name: "return" });
+  assert.deepEqual(await p, { kind: "submit", text: "hiz" });
+});
+
+test("mouse: without dragSelect a press+drag never paints or copies (caret still moves on double-click)", async () => {
+  const keys = new FakeKeySource();
+  const screen = new FakeScreen();
+  const p = readInput({ keys, screen, theme }, { prompt: "> ", history: [], files: () => [], mouse: true, nowFn: () => 1 });
+  keys.type("ab");
+  keys.mouse({ x: 0, y: 23, pressed: true });
+  keys.mouse({ x: 5, y: 23, pressed: true, motion: true });
+  keys.mouse({ x: 5, y: 23, pressed: false });
+  assert.ok(!screen.out.includes("\x1b[7m"), "no highlight without a screen-mirroring transcript");
+  assert.ok(!screen.out.includes("]52;"), "no copy either");
+  keys.emit({ name: "return" });
+  assert.deepEqual(await p, { kind: "submit", text: "ab" });
+});
+
+test("ghost-text: Tab accepts the history suggestion (and a bare Tab inserts nothing)", async () => {
+  const { p } = run(
+    (k) => {
+      k.type("git s");
+      k.emit({ name: "tab" }); // fills from history → "git status"
+      k.emit({ name: "return" });
+    },
+    { history: ["git status"] },
+  );
+  assert.deepEqual(await p, { kind: "submit", text: "git status" });
+  const { p: bare } = run((k) => {
+    k.type("xyz");
+    k.emit({ name: "tab" }); // no suggestion → swallowed, no literal tab
+    k.emit({ name: "return" });
+  });
+  assert.deepEqual(await bare, { kind: "submit", text: "xyz" });
 });
 
 test("ghost-text: Right accepts the history suggestion", async () => {

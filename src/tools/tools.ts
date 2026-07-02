@@ -12,8 +12,23 @@ import fs from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { computeLineDiff, formatFileDiff } from "../ui/diff.ts";
+import { renderTodos, type Todo, type TodoStatus } from "../ui/todo.ts";
 import { exec, execFile } from "node:child_process";
 import type { ToolDef } from "../model/ollamaClient.ts";
+
+// Optional pre-mutation hook: called with the ABSOLUTE path just before write_file/edit_file/multi_edit change it.
+// The CLI wires this to the checkpoint store (/rewind); tools never depend on state modules directly (DIP).
+let beforeWriteHook: ((absPath: string) => void) | null = null;
+export function setBeforeWriteHook(fn: ((absPath: string) => void) | null): void {
+  beforeWriteHook = fn;
+}
+function notifyBeforeWrite(absPath: string): void {
+  try {
+    beforeWriteHook?.(absPath);
+  } catch {
+    /* a checkpoint failure must never block the edit */
+  }
+}
 
 /**
  * Tracks which files the agent has read (and their mtime at read time) so
@@ -392,6 +407,7 @@ export const writeFileTool: Tool = {
       /* new file → no previous content */
     }
     try {
+      notifyBeforeWrite(abs); // checkpoint the pre-write state for /rewind
       await fs.mkdir(path.dirname(abs), { recursive: true });
       await fs.writeFile(abs, content, "utf8");
     } catch (err) {
@@ -405,7 +421,9 @@ export const writeFileTool: Tool = {
         /* ignore */
       }
     }
-    const wd = computeLineDiff(prevContent, content);
+    // Cap the shown diff: a brand-new 100-line file would otherwise flood the transcript (and the model's context)
+    // with every line — the +N header still carries the real total, and the diff truncates with a ⋯ row.
+    const wd = computeLineDiff(prevContent, content, 3, 20);
     return `Wrote ${Buffer.byteLength(content, "utf8")} bytes to ${rel}.` + (wd.added + wd.removed > 0 ? "\n" + formatFileDiff(rel, "write_file", wd) : "");
   },
 };
@@ -516,6 +534,7 @@ export const editFileTool: Tool = {
           ...fileLines.slice(i + oldLines.length),
         ].join("\n");
         try {
+          notifyBeforeWrite(abs);
           await fs.writeFile(abs, rebuilt, "utf8");
         } catch (err) {
           return `Error writing ${rel}: ${(err as Error).message}`;
@@ -542,6 +561,7 @@ export const editFileTool: Tool = {
 
     const updated = args.replace_all ? content.split(oldStr).join(newStr) : content.replace(oldStr, newStr);
     try {
+      notifyBeforeWrite(abs);
       await fs.writeFile(abs, updated, "utf8");
     } catch (err) {
       return `Error writing ${rel}: ${(err as Error).message}`;
@@ -644,6 +664,7 @@ export const multiEditTool: Tool = {
     }
 
     try {
+      notifyBeforeWrite(abs);
       await fs.writeFile(abs, working, "utf8");
     } catch (err) {
       return `Error writing ${rel}: ${(err as Error).message}`;
@@ -903,6 +924,57 @@ export const findFilesTool: Tool = {
   },
 };
 
+// ----------------------------- todo_write -----------------------------
+
+/** Maintain a task checklist for the current work (pending / in_progress / completed). Pure display — no side effects. */
+export const todoWriteTool: Tool = {
+  name: "todo_write",
+  description:
+    "Record or update your task checklist for the current work. Pass the FULL list each time. Each item: " +
+    "{ content, status: pending|in_progress|completed, activeForm }. Keep exactly one item in_progress. Use it to " +
+    "plan multi-step work and show progress.",
+  readOnly: true,
+  parameters: {
+    type: "object",
+    properties: {
+      todos: {
+        type: "array",
+        description: "The complete task list (replaces the previous one).",
+        items: {
+          type: "object",
+          properties: {
+            content: { type: "string", description: "Imperative task, e.g. 'Run tests'." },
+            status: { type: "string", enum: ["pending", "in_progress", "completed"] },
+            activeForm: { type: "string", description: "Present-continuous form shown while in progress, e.g. 'Running tests'." },
+          },
+          required: ["content", "status"],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ["todos"],
+    additionalProperties: false,
+  },
+  async execute(args) {
+    const raw = Array.isArray(args.todos) ? args.todos : null;
+    if (!raw) return "Error: 'todos' must be an array of { content, status, activeForm? }.";
+    const todos: Todo[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      const t = (raw[i] ?? {}) as Record<string, unknown>;
+      const content = asString(t.content).trim();
+      const status = asString(t.status).trim();
+      if (!content) return `Error: todo #${i + 1} needs a non-empty 'content'.`;
+      if (status !== "pending" && status !== "in_progress" && status !== "completed") {
+        return `Error: todo #${i + 1} 'status' must be pending, in_progress, or completed.`;
+      }
+      const activeForm = asString(t.activeForm).trim();
+      todos.push({ content, status: status as TodoStatus, activeForm: activeForm || undefined });
+    }
+    const done = todos.filter((t) => t.status === "completed").length;
+    return `Task list (${done}/${todos.length}):\n${renderTodos(todos)}`;
+  },
+};
+
 /** A registry with the read-only built-ins only. */
 export function createDefaultRegistry(): ToolRegistry {
   return new ToolRegistry().register(readFileTool).register(grepTool).register(findFilesTool);
@@ -917,5 +989,6 @@ export function createFullRegistry(): ToolRegistry {
     .register(writeFileTool)
     .register(editFileTool)
     .register(multiEditTool)
-    .register(bashTool);
+    .register(bashTool)
+    .register(todoWriteTool);
 }

@@ -31,3 +31,9 @@ test("renderSearch shows the query + match; themed adds ANSI", () => {
   assert.ok(renderSearch(s, HIST, makeTheme(false)).includes("git status"));
   assert.ok(renderSearch(s, HIST, makeTheme(true)).includes("\x1b["));
 });
+
+test("renderSearch hint: opt-in legend appended; off by default", () => {
+  const s = { query: "git", index: 0 };
+  assert.ok(!renderSearch(s, HIST, makeTheme(false)).includes("esc cancel"));
+  assert.ok(renderSearch(s, HIST, makeTheme(false), true).includes("esc cancel"));
+});

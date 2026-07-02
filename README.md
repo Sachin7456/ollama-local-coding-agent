@@ -1,4 +1,4 @@
-<!--
+﻿<!--
   qwen-harness — the private, offline, zero-dependency AI coding agent for local
   Qwen models via Ollama.
   SEO keywords: local LLM agent, offline AI coding assistant, Ollama, Qwen,
@@ -16,7 +16,7 @@
 <img src="https://readme-typing-svg.demolab.com?font=Fira+Code&size=22&pause=900&color=8957E5&center=true&vCenter=true&width=680&lines=Private.+Offline.+Zero+dependencies.;A+real+AI+coding+agent+%E2%80%94+not+a+chatbot.;Powered+by+Ollama+%2B+Qwen%2C+on+YOUR+machine.;No+cloud.+No+API+keys.+No+data+leaves." alt="tagline" />
 
 <p>
-  <img src="https://img.shields.io/badge/tests-438%20passing-2ea44f" alt="tests" />
+  <img src="https://img.shields.io/badge/tests-530%20passing-2ea44f" alt="tests" />
   <img src="https://img.shields.io/badge/dependencies-0-2ea44f" alt="zero dependencies" />
   <img src="https://img.shields.io/badge/build-none-2ea44f" alt="no build step" />
   <img src="https://img.shields.io/badge/runs-100%25%20offline-6e40c9" alt="offline" />
@@ -62,11 +62,11 @@ No cloud. No API keys. No telemetry. Your code never leaves your computer.
   inside Docker/WSL or set a sandbox wrapper.
 - 🪶 **Built for small local models.** Argument validation + repair, malformed
   tool-call recovery, and automatic context compaction make modest models reliable.
-- ✅ **Battle-tested.** 438 automated tests, plus a mandatory secret scan on every run.
+- ✅ **Battle-tested.** 530 automated tests, plus a mandatory secret scan on every run.
 
 ## ✨ What it can do
 
-🧩 Use real tools (`read` · `find-files` · `grep` · `write` · `edit` · `multi-edit` · `bash` · `powershell`) &nbsp;•&nbsp;
+🧩 Use real tools (`read` · `find-files` · `grep` · `write` · `edit` · `multi-edit` · `bash` · `powershell` · `todo`) &nbsp;•&nbsp;
 ⚡ run independent **tool calls in parallel** &nbsp;•&nbsp;
 👥 split work across **2 parallel agents** &nbsp;•&nbsp;
 🧠 **remember** facts across chats &nbsp;•&nbsp;
@@ -75,7 +75,7 @@ No cloud. No API keys. No telemetry. Your code never leaves your computer.
 🔁 switch models on the fly &nbsp;•&nbsp;
 🛑 **cancel** a running task with Ctrl+C &nbsp;•&nbsp;
 🪶 auto-compact long chats &nbsp;•&nbsp;
-🎨 **colorized** markdown + diff output (NO_COLOR-safe) &nbsp;•&nbsp;
+🎨 **colorized** markdown + **syntax-highlighted** code + **clickable links** + diff output (NO_COLOR-safe) &nbsp;•&nbsp;
 ⌨️ **command history** + Tab-autocomplete &nbsp;•&nbsp;
 📊 a **context-usage meter** &nbsp;•&nbsp;
 🎚️ pick models with `/model`.
@@ -102,6 +102,8 @@ This README is the front door. Everything else lives in a focused document:
 ```bash
 ollama serve     # start your local model server
 npm start        # launch the agent (interactive)
+# Windows tip: use .\qwen.cmd instead of npm start — then Ctrl+C cancels a running
+# request without closing the app (npm's shell shim exits on the first Ctrl+C).
 ```
 
 Then just type what you want in plain English. Full walkthrough, options, and
@@ -155,15 +157,16 @@ problems, mid-chat:
 **⚡ One-and-done for a quick task:**
 ```bash
 npm start -- "list the files here and tell me which is largest"
+npm start -- --json "…"     # emit one JSON event per line (JSONL) for scripts / piping / logs
 ```
 
-**⌨️ REPL commands:** `/help` · `/model [tag]` · `/mode [mode]` · `/models` · `/context` · `/cost` · `/search <text>` · `/sessions` · `/new` · `/resume` · `/rename <title>` · `/compact` · `/editor` · `/theme` · `/clear` · `/perms` · `/exit`. On a terminal the **rich input is on by default**: a live `/` command menu (with argument submenus), `@` file mentions, fish-style **ghost-text** suggestions (→/End to accept), Ctrl+R search, **bracketed paste** (big pastes collapse to `[Pasted text #N]` and expand on send), **undo/redo** (Ctrl+Z/Ctrl+_), a **kill-ring** + word-wise editing, `!shell` escape, **arrow-key permission approvals** (↑/↓ + Enter), **Shift+Tab** to cycle the permission mode, a live **↑in ↓out** token counter (per turn + in the status line; also `/cost`), **searchable** `/resume` + `/model` pickers (name a chat with `/rename`), and a **`+N -N`** added/removed summary on edits. Prefer the classic line editor? `QWEN_HARNESS_PLAIN_INPUT=1` gives the plain readline REPL (Tab-complete + UP/DOWN history, y/a/N approvals). Piped/non-TTY input always uses the plain path.
+**⌨️ REPL commands:** `/help` · `/model [tag]` · `/mode [mode]` · `/models` · `/context` · `/cost` · `/search <text>` · `/sessions` · `/new` · `/resume` · `/rename <title>` · `/compact` · `/editor` · `/image <path>` · `/copy` · `/rewind` · `/theme` · `/clear` · `/perms` · `/exit`. On a terminal the **rich input is on by default**: a live `/` command menu (with argument submenus), `@` file mentions, fish-style **ghost-text** suggestions (→/End to accept), Ctrl+R search, **bracketed paste** (big pastes collapse to `[Pasted text #N]` and expand on send), **undo/redo** (Ctrl+Z/Ctrl+_), a **kill-ring** + word-wise editing, `!shell` escape, **arrow-key permission approvals** (↑/↓ + Enter), **Shift+Tab** to cycle the permission mode, a live **↑in ↓out** token counter (per turn + in the status line; also `/cost`), **fuzzy-searchable** pickers and menus (fzf-style ranking; name a chat with `/rename`), **word-level diff highlights**, **markdown tables** (width-aware), a **stall indicator** when the model goes quiet, the session in your **tab title**, `/copy` to put the last answer on the clipboard, **file checkpoints + `/rewind`** (undo the agent's edits back to any earlier ask — and undo the undo), **secret-aware paste** (a pasted API key is never echoed to the screen), a **resume recap**, **Esc-Esc** to clear the line, **Ctrl+S** to stash/restore a draft, **Ctrl+L** to redraw, and a **`+N -N`** added/removed summary on edits, **syntax-highlighted** code blocks, **clickable links** (OSC-8), one-time **first-run tips**, key **hints** in menus, **terminal-native notifications** — an OS popup straight from an escape sequence on kitty/ghostty/WezTerm/iTerm2 (with a plain bell elsewhere; default on a TTY, `QWEN_HARNESS_BELL=0` to silence; tmux-safe) plus an optional OS toast (`QWEN_HARNESS_NOTIFY=1`), fired when a **permission prompt waits >6s** or a **longer turn completes** (tune with `QWEN_HARNESS_NOTIFY_AFTER=<seconds>`, `0` = every turn), and a **reduced-motion** mode (`QWEN_HARNESS_REDUCED_MOTION=1`), **terminal-resize** re-layout, **drag-and-drop** file paths into the prompt, an opt-in **mouse** (`QWEN_HARNESS_MOUSE=1`; Linux/macOS + Windows Terminal-class consoles): **double-click** moves the caret; text selection stays NATIVE — **Shift+drag** at the prompt (terminals bypass mouse capture while Shift is held) and plain drag whenever a task is running (the mouse is handed back to the terminal then, so wheel-scrolling works too). An experimental in-app drag-select with copy-on-release (OSC 52) exists behind `QWEN_HARNESS_DRAG_SELECT=1`, and inline **images** in supporting terminals (`/image <path>`; iTerm2/kitty). Prefer the classic line editor? `QWEN_HARNESS_PLAIN_INPUT=1` gives the plain readline REPL (Tab-complete + UP/DOWN history, y/a/N approvals). Piped/non-TTY input always uses the plain path.
 
 > Prefer a full, step-by-step walkthrough? → **[USER-GUIDE.md](./USER-GUIDE.md)**.
 
 ## ⭐ At a glance
 
-**438 tests · 0 dependencies · no build step · 100% offline · Apache-2.0 licensed.**
+**530 tests · 0 dependencies · no build step · 100% offline · Apache-2.0 licensed.**
 
 ## 🙏 Help wanted
 

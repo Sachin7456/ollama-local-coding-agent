@@ -6,6 +6,7 @@
 import type { Key } from "./io.ts";
 import type { Theme } from "./theme.ts";
 import { makeTheme } from "./theme.ts";
+import { fuzzyRank } from "./fuzzy.ts";
 
 export interface ListItem<T> {
   label: string;
@@ -23,11 +24,11 @@ export function makeList<T>(items: ListItem<T>[]): ListState<T> {
   return { items, filter: "", index: 0 };
 }
 
-/** Case-insensitive substring filter over labels (no filter → all items). */
+/** Fuzzy filter+rank over labels (fzf-style scoring — boundaries/camel/consecutive win; no filter → all items). */
 export function filtered<T>(s: ListState<T>): ListItem<T>[] {
-  const f = s.filter.trim().toLowerCase();
+  const f = s.filter.trim();
   if (!f) return s.items;
-  return s.items.filter((it) => it.label.toLowerCase().includes(f));
+  return fuzzyRank(f, s.items, (it) => it.label);
 }
 
 export interface ListResult<T> {
@@ -52,10 +53,15 @@ export function applyKey<T>(s: ListState<T>, k: Key): ListResult<T> {
   return { state: s };
 }
 
+/** The contextual key-hint shown beneath a picker (so users don't have to guess the controls). Pure. */
+export function listHint(theme: Theme = makeTheme(false)): string {
+  return theme.dim("  ↑/↓ move · ⏎ select · esc cancel · type to filter");
+}
+
 /** Render the visible window of the filtered list, marking the selected row. Pure → returns a multi-line string. */
-export function renderList<T>(s: ListState<T>, theme: Theme = makeTheme(false), max = 8): string {
+export function renderList<T>(s: ListState<T>, theme: Theme = makeTheme(false), max = 8, hint = false): string {
   const list = filtered(s);
-  if (list.length === 0) return theme.dim("  (no matches)");
+  if (list.length === 0) return theme.dim("  (no matches)") + (hint ? "\n" + listHint(theme) : "");
   const start = Math.min(Math.max(0, s.index - max + 1), Math.max(0, list.length - max));
   const view = list.slice(start, start + max);
   const rows = view.map((it, i) => {
@@ -63,9 +69,10 @@ export function renderList<T>(s: ListState<T>, theme: Theme = makeTheme(false), 
     const sel = actual === s.index;
     const marker = sel ? theme.accent("❯ ") : "  ";
     const label = sel ? theme.accent(it.label) : it.label;
-    const hint = it.hint ? theme.dim("  " + it.hint) : "";
-    return `${marker}${label}${hint}`;
+    const rowHint = it.hint ? theme.dim("  " + it.hint) : "";
+    return `${marker}${label}${rowHint}`;
   });
   if (list.length > view.length) rows.push(theme.dim(`  … +${list.length - view.length} more`));
+  if (hint) rows.push(listHint(theme));
   return rows.join("\n");
 }
