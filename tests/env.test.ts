@@ -5,7 +5,19 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseDotEnv, loadDotEnv } from "../src/cli/loadEnv.ts";
+import { parseDotEnv, loadDotEnv, dotEnvCandidates, installRootDir } from "../src/cli/loadEnv.ts";
+
+test("dotEnvCandidates: launch folder first, then the harness home, then the install folder (deduped)", () => {
+  const cwd = path.join(os.tmpdir(), "some-project");
+  const c = dotEnvCandidates(cwd);
+  assert.equal(c[0], path.resolve(path.join(cwd, ".env"))); // nearest wins
+  assert.ok(c.includes(path.resolve(path.join(os.homedir(), ".qwen-harness", ".env"))));
+  assert.ok(c.includes(path.resolve(path.join(installRootDir(), ".env"))));
+  // launching FROM the clone itself must not list the same file twice
+  const fromClone = dotEnvCandidates(installRootDir());
+  assert.equal(new Set(fromClone).size, fromClone.length);
+  assert.equal(fromClone.length, 2);
+});
 
 test("parses KEY=VALUE pairs", () => {
   const out = parseDotEnv("OLLAMA_BASE_URL=http://127.0.0.1:11434\nHARNESS_MODEL=qwen2.5-coder:7b");

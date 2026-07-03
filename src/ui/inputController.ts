@@ -24,7 +24,7 @@ import { isLeftClick, isLeftDrag } from "./mouse.ts";
 import { isDoubleClick, orderSpan, extractSelection, renderSelectedRow, type Press, type Cell } from "./mouseSelect.ts";
 import { buildViewportRows, type ViewportModel } from "./viewportModel.ts";
 import { osc52Copy } from "./clipboard.ts";
-import { looksLikeSecret } from "./secretMask.ts";
+import { looksLikeSecret, maskSecrets } from "./secretMask.ts";
 
 export interface InputDeps {
   keys: KeySource;
@@ -189,10 +189,15 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
       screen.showCursor();
       // Collapse the whole composer frame out of the transcript: erase the region (rules, hints, overlays) and, on
       // submit, leave ONLY the `❯ message` line behind — the scrollback reads like a clean conversation.
+      // Secret tokens in the echo are masked — TYPED keys used to slip past the paste-only masking and sit in
+      // scrollback forever (the real text still submits; masking is display-only).
       screen.up(lastCursorRow);
       screen.cursorTo(0);
       screen.clearBelow();
-      if (outcome.kind === "submit") screen.write(editor.renderInput(ed, opts.prompt) + "\n");
+      if (outcome.kind === "submit") {
+        const echo = looksLikeSecret(ed.text) ? opts.prompt + maskSecrets(ed.text) : editor.renderInput(ed, opts.prompt);
+        screen.write(echo + "\n");
+      }
       // expand any "[Pasted text #N]" placeholders back to their full content before handing the text off.
       const out: InputOutcome = outcome.kind === "submit" ? { kind: "submit", text: pasteStore.expand(outcome.text) } : outcome;
       resolve(out);
@@ -225,6 +230,8 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
 
     const onKey = (k: Key): void => {
       if (k.name !== "escape") lastEscAt = 0; // ANY other key breaks an Esc-Esc chain — wherever it's handled
+      // Re-arm mouse tracking after a wheel-scroll released it (enableMouse is a no-op while already on).
+      if (opts.mouse && keys.enableMouse) keys.enableMouse();
       if (flash || selDirty) {
         // any keypress dismisses the one-shot hint and the mouse-selection highlight (terminal convention)
         flash = "";
@@ -472,6 +479,13 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
       const now = opts.nowFn ?? Date.now;
       unsubMouse = keys.onMouse((e) => {
         if (overlay.type !== "none") return;
+        // Wheel = the user wants to SCROLL — something only the terminal can do on the normal buffer. Hand the
+        // mouse back immediately (this first notch is consumed; every next one scrolls natively), and the next
+        // keypress re-arms tracking (see onKey's re-arm line). Far better than swallowing scrolling wholesale.
+        if (e.button === 64 || e.button === 65) {
+          keys.disableMouse?.();
+          return;
+        }
         if (opts.dragSelect && isLeftDrag(e) && selAnchor) {
           if (!selModel) {
             // SNAP at drag start: guessing how an arbitrary screen is laid out proved wrong in the field (blank

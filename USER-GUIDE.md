@@ -279,6 +279,8 @@ and modern Windows consoles (Windows Terminal, VS Code). Then:
 
 - **Double-click** anywhere in your typed line → the cursor jumps there. A single click does
   nothing on purpose, so a stray click never moves your cursor.
+- **Wheel-scrolling just works**: the first notch hands the mouse back to the terminal and your
+  scrolling is native from there; typing anything re-engages the mouse features.
 - **Selecting & copying text** stays exactly the terminal's own (the familiar translucent
   highlight), with one thing to know:
   - **While a task is running** — just **drag normally**. The mouse belongs to the terminal
@@ -514,6 +516,10 @@ runs only at launch, so it never slows things down once you're working.)
 - **Your chats and remembered facts:** a hidden folder in your home directory
   (`~/.qwen-harness/`).
 - **The tool itself:** the `qwen-harness` folder you launched it from.
+- **Your settings (`.env`) and model list (`models.json`):** looked up in three places, nearest
+  wins — the folder you **launch from** (per-project overrides), then `~/.qwen-harness/`
+  (your global copies), then the harness's own folder. So you can run it from any directory
+  and your configuration travels with it.
 - **Your work:** it only reads or writes files inside the folder you run it in — paths that try to
   escape (`../…`, absolute paths outside it, or symlinks that point out) are refused.
 

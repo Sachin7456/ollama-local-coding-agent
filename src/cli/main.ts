@@ -62,7 +62,7 @@ import { osc52Copy } from "../ui/clipboard.ts";
 import { setTitleSeq } from "../ui/title.ts";
 import { setBeforeWriteHook } from "../tools/tools.ts";
 import { snapshotBeforeWrite, rewindPoints, rewindTo } from "../state/checkpoints.ts";
-import { looksLikeSecret, maskSecretPreview } from "../ui/secretMask.ts";
+import { looksLikeSecret, maskSecretPreview, maskSecrets } from "../ui/secretMask.ts";
 import { firstRunTips, isOnboarded, markOnboarded } from "../ui/onboarding.ts";
 import { imageProtocol, inlineImageSeq } from "../ui/image.ts";
 import { spawn, spawnSync } from "node:child_process";
@@ -154,7 +154,7 @@ async function main(): Promise<void> {
   if (args.listSessions) {
     const sessions = listSessions();
     if (sessions.length === 0) console.log("No saved sessions.");
-    else for (const s of sessions) console.log(`${s.id}  ${s.createdAt}  (${s.messages} msgs)  ${s.firstUser}`);
+    else for (const s of sessions) console.log(`${s.id}  ${s.createdAt}  (${s.messages} msgs)  ${maskSecrets(s.firstUser)}`);
     return;
   }
 
@@ -219,6 +219,18 @@ async function main(): Promise<void> {
   const memWarn = checkMemoryHeadroom(localModels, getModels());
   if (memWarn) console.warn(`⚠️  ${memWarn}`);
 
+  // Session recap: the newest real user ask, one line, secrets masked — "where was I?" without re-reading the
+  // transcript. Shared by BOTH resume paths (the in-chat /resume picker and the --resume CLI flag).
+  const lastAskRecap = (msgs: ChatMessage[]): string | null => {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (m.role === "user" && typeof m.content === "string" && m.content.trim()) {
+        return `last ask: "${maskSecrets(m.content.trim()).slice(0, 100)}"`;
+      }
+    }
+    return null;
+  };
+
   // Session persistence: resume an existing transcript or start a fresh one.
   let history: ChatMessage[] = [];
   let session: Session;
@@ -238,6 +250,8 @@ async function main(): Promise<void> {
         }
       }
       console.log(`resumed session ${session.id} (${history.length} messages)`);
+      const recap = lastAskRecap(history);
+      if (recap) console.log(`  ${recap}`); // same recap the in-chat /resume prints — --resume was missing it
     } catch (e) {
       console.error(`⛔ ${(e as Error).message}`);
       process.exit(1);
@@ -264,7 +278,10 @@ async function main(): Promise<void> {
   const richInput = Boolean(stdin.isTTY) && process.env.QWEN_HARNESS_PLAIN_INPUT !== "1";
   const keySource = richInput ? new NodeKeySource() : null; // owns stdin in rich mode (main input + approval dialog)
   const screenImpl = richInput ? uiScreen : null;
-  const pinned = richInput && process.env.QWEN_HARNESS_PIN === "1"; // opt-in: pin the composer to the bottom (DECSTBM)
+  // Pinned (bottom) composer is the DEFAULT interactive experience — it went opt-in→default once field-hardened;
+  // running from a folder without the project's .env used to silently lose it, which read as a regression.
+  // QWEN_HARNESS_NO_PIN=1 opts back out to the unpinned rich input (QWEN_HARNESS_PIN=1 is legacy: already default).
+  const pinned = richInput && process.env.QWEN_HARNESS_NO_PIN !== "1";
   const bell = bellEnabled(process.env, Boolean(stdout.isTTY)); // default-on for a TTY; QWEN_HARNESS_BELL=0 to silence
   const desktopNotify = desktopNotifyEnabled(process.env); // opt-in QWEN_HARNESS_NOTIFY=1: OS toast when a turn finishes
   const reducedMotion = prefersReducedMotion(process.env); // a11y / low-distraction: static spinner glyph + slow repaint
@@ -522,7 +539,7 @@ async function main(): Promise<void> {
         qLive = "";
         if (t) {
           queuedMsgs.push(t);
-          activeFooter?.commit(theme.dim(`» queued: ${t}`));
+          activeFooter?.commit(theme.dim(`» queued: ${maskSecrets(t)}`));
         }
         repaintTurnFooter?.();
         return;
@@ -600,7 +617,9 @@ async function main(): Promise<void> {
   async function runTask(text: string): Promise<void> {
     const client = clientFor(activeModel); // resolve per task so a `/model` switch (even cloud<->local) picks the right client
     // Checkpoints: every file mutation this task makes snapshots its pre-write state, anchored to this ask (/rewind).
-    const taskLabel = text.trim().slice(0, 60) || "(task)";
+    // maskSecrets: labels/titles surface in the composer rule, /sessions, /rewind pickers AND persist to disk —
+    // an ask that carries an API key must never become any of those verbatim (field-caught: it became the title).
+    const taskLabel = maskSecrets(text.trim()).slice(0, 60) || "(task)";
     // Auto-title: an untitled chat takes its FIRST ask as the title (like the big CLIs) — /rename always overrides.
     if (!session.meta.title && taskLabel !== "(task)") {
       try {
@@ -672,7 +691,7 @@ async function main(): Promise<void> {
         if (queueEnabled) {
           // The SAME framed composer as at the prompt — top rule (mode · title), live ❯ box, bottom rule — so the
           // box never "disappears" while the model works. Queued messages live in the transcript ("» queued:").
-          const label = `${permissions.mode}${session.meta.title ? " · " + session.meta.title : ""}`;
+          const label = `${permissions.mode}${session.meta.title ? " · " + maskSecrets(session.meta.title) : ""}`;
           lines.push(labeledRule(cols(), theme, label));
           lines.push(theme.accent("❯ ") + qLive); // type your next ask while this one runs
           lines.push(labeledRule(cols(), theme));
@@ -917,7 +936,7 @@ async function main(): Promise<void> {
         case "sessions": {
           const rows = listSessions(ctx.cwd); // A3: this project only
           if (rows.length === 0) console.log("(no saved sessions for this project yet)");
-          else for (const s of rows) console.log(`${s.id}  ${s.createdAt}  (${s.messages} msgs)  ${sessionTitle(s)}`);
+          else for (const s of rows) console.log(`${s.id}  ${s.createdAt}  (${s.messages} msgs)  ${maskSecrets(sessionTitle(s))}`);
           return true;
         }
         case "new": {
@@ -1038,7 +1057,7 @@ async function main(): Promise<void> {
           }
           let chosenId: string | null;
           if (richInput && keySource && screenImpl) {
-            const items = rows.map((s) => ({ label: sessionTitle(s), value: s.id, hint: `${relativeTime(s.createdAt, Date.now())} · ${s.messages} msgs` }));
+            const items = rows.map((s) => ({ label: maskSecrets(sessionTitle(s)), value: s.id, hint: `${relativeTime(s.createdAt, Date.now())} · ${s.messages} msgs` }));
             chosenId = await runSelect({ keys: keySource, screen: screenImpl, theme }, items, "Resume which session?");
           } else {
             console.log(
@@ -1059,17 +1078,8 @@ async function main(): Promise<void> {
             session = opened.session;
             history = opened.messages;
             console.log(theme.ok(`resumed ${session.id} (${history.length} messages)`));
-            // Session recap: where you left off, without re-reading the transcript. Secret-bearing asks stay masked
-            // here too — the paste mask is display-only, so the transcript can hold the real bytes.
-            for (let i = history.length - 1; i >= 0; i--) {
-              const m = history[i];
-              if (m.role === "user" && typeof m.content === "string" && m.content.trim()) {
-                const raw = m.content.trim();
-                const shown = looksLikeSecret(raw) ? maskSecretPreview(raw) : raw.slice(0, 100);
-                console.log(theme.dim(`  last ask: "${shown}"`));
-                break;
-              }
-            }
+            const recap = lastAskRecap(history); // shared with the --resume CLI path; secrets masked inside
+            if (recap) console.log(theme.dim(`  ${recap}`));
           } catch (e) {
             console.log(`(couldn't open: ${(e as Error).message})`);
           }
@@ -1077,13 +1087,14 @@ async function main(): Promise<void> {
         }
         case "rename": {
           if (!arg) {
-            console.log(theme.dim(`current title: ${session.meta.title ?? "(untitled)"}  —  use /rename <title>`));
+            console.log(theme.dim(`current title: ${maskSecrets(session.meta.title ?? "(untitled)")}  —  use /rename <title>`));
             return true;
           }
           try {
-            setSessionTitle(session.id, arg);
-            session.meta.title = arg;
-            console.log(theme.ok(`renamed this session -> "${arg}"`));
+            const safe = maskSecrets(arg); // even an explicit rename must not persist a credential
+            setSessionTitle(session.id, safe);
+            session.meta.title = safe;
+            console.log(theme.ok(`renamed this session -> "${safe}"`));
           } catch (e) {
             console.log(`(couldn't rename: ${(e as Error).message})`);
           }
@@ -1129,14 +1140,14 @@ async function main(): Promise<void> {
           }
           let seq: number | null = null;
           if (richInput && keySource && screenImpl) {
-            const items = points.map((p) => ({ label: p.label, value: p.seq, hint: relativeTime(Date.parse(p.at), Date.now()) }));
+            const items = points.map((p) => ({ label: maskSecrets(p.label), value: p.seq, hint: relativeTime(Date.parse(p.at), Date.now()) }));
             seq = await runSelect(
               { keys: keySource, screen: screenImpl, theme },
               items,
               "Rewind files to just BEFORE which ask? (undoes it AND everything after)",
             );
           } else {
-            console.log(formatPicker(points.map((p) => ({ label: p.label, badge: relativeTime(Date.parse(p.at), Date.now()) })), theme));
+            console.log(formatPicker(points.map((p) => ({ label: maskSecrets(p.label), badge: relativeTime(Date.parse(p.at), Date.now()) })), theme));
             const pick = parsePick(await ask("rewind to before which? (number, blank = cancel): "), points.length);
             seq = pick === null ? null : points[pick].seq;
           }
@@ -1222,11 +1233,11 @@ async function main(): Promise<void> {
   console.log(
     theme.dim(
       `input: ${pinned ? "pinned (bottom)" : richInput ? "rich" : "plain"}` +
-        (richInput && !pinned ? "   (set QWEN_HARNESS_PIN=1 to pin the composer to the bottom)" : ""),
+        (richInput && !pinned ? "   (unpinned — QWEN_HARNESS_NO_PIN=1 is set; unset it for the pinned composer)" : ""),
     ),
   );
   if (richInput && process.env.QWEN_HARNESS_MOUSE === "1") {
-    console.log(theme.dim("mouse: double-click moves the caret · select text with Shift+drag (plain drag works while a task runs)"));
+    console.log(theme.dim("mouse: double-click moves the caret · wheel scrolls · select text with Shift+drag (plain drag works while a task runs)"));
   }
   if (!isOnboarded()) {
     console.log("\n" + firstRunTips(theme) + "\n"); // one-time cheat-sheet for a brand-new user
@@ -1268,7 +1279,7 @@ async function main(): Promise<void> {
       if (richInput && keySource && screenImpl) {
         // Composer frame: top rule carries mode + session title, ❯ prompt, bottom rule, dim status hints beneath.
         const composerLabel = (): string =>
-          `${permissions.mode}${session.meta.title ? " · " + session.meta.title : ""}`;
+          `${permissions.mode}${session.meta.title ? " · " + maskSecrets(session.meta.title) : ""}`;
         const outcome = await readInput(
           { keys: keySource, screen: screenImpl, theme },
           {
@@ -1309,7 +1320,7 @@ async function main(): Promise<void> {
         if (input) {
           richHistory = [input, ...richHistory.filter((h) => h !== input)].slice(0, 1000);
           saveHistory(richHistory); // rich mode bypasses readline's own history event
-          scrollTail.record(theme.accent("❯ ") + input); // the composer's `❯ message` echo, for resize replays
+          scrollTail.record(theme.accent("❯ ") + maskSecrets(input)); // `❯` echo for resize replays — tokens masked
         }
       } else {
         console.log("\n" + status);

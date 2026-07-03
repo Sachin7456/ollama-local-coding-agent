@@ -8,6 +8,11 @@ const SHAPES: RegExp[] = [
   /\bAKIA[0-9A-Z]{16}\b/, // AWS access key id
   /\bgh[pousr]_[A-Za-z0-9]{30,}\b/, // GitHub tokens (ghp_/gho_/ghu_/ghs_/ghr_)
   /\bsk-[A-Za-z0-9_-]{20,}\b/, // sk-prefixed model-provider secret keys (sk-..., sk-proj-...)
+  /\bgsk_[A-Za-z0-9]{20,}\b/, // Groq API key (field-caught: typed one echoed plainly — gsk_ was missing here)
+  /\bhf_[A-Za-z0-9]{20,}\b/, // Hugging Face token
+  /\bcsk-[A-Za-z0-9]{20,}\b/, // Cerebras API key
+  /\bnvapi-[A-Za-z0-9_-]{20,}\b/, // NVIDIA API key
+  /\bpplx-[A-Za-z0-9]{20,}\b/, // Perplexity API key
   /\b[sr]k_live_[A-Za-z0-9]{16,}\b/, // Stripe live keys
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/, // Slack tokens
   /\bAIza[0-9A-Za-z_-]{35}\b/, // Google API key
@@ -16,7 +21,9 @@ const SHAPES: RegExp[] = [
   /\bglpat-[A-Za-z0-9_-]{20,}\b/, // GitLab PAT
 ];
 
-const CONTEXT_RE = /(api[_-]?key|secret|token|password|passwd|credential|authorization|bearer)/i;
+// A bare "key"/"api" nearby counts as context too — "ye ek key h <token>" is exactly how keys get typed in chat,
+// and over-masking is harmless (display-only; the real text still submits).
+const CONTEXT_RE = /(api[_-]?key|\bkey\b|\bapi\b|secret|token|password|passwd|credential|authorization|bearer)/i;
 const CANDIDATE_RE = /\b[A-Za-z0-9+/_=-]{24,}\b/g;
 
 /** Shannon entropy in bits/char. Random base64 ≈ 4.7+; prose sits ≈ 3.2. */
@@ -54,4 +61,22 @@ export function maskSecretPreview(text: string): string {
   const head = flat.slice(0, 6);
   const tail = flat.slice(-4);
   return `${head}…${"*".repeat(8)}…${tail}`;
+}
+
+/**
+ * Mask only the secret TOKENS inside mixed text, leaving the surrounding words readable — for display surfaces
+ * that show user text back (the submitted `❯` echo, auto-generated session titles, queue acknowledgements,
+ * transcript replays). Display-only, like everything in this module: the real text still goes to the model.
+ */
+export function maskSecrets(text: string): string {
+  let out = text;
+  for (const re of SHAPES) out = out.replace(new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g"), (m) => maskSecretPreview(m));
+  if (CONTEXT_RE.test(out)) {
+    out = out.replace(CANDIDATE_RE, (m) => {
+      const hexish = /^[0-9a-fA-F]{48,}$/.test(m);
+      const secretish = hexish ? shannonEntropy(m) >= 3.0 : shannonEntropy(m) >= 4.0;
+      return secretish ? maskSecretPreview(m) : m;
+    });
+  }
+  return out;
 }

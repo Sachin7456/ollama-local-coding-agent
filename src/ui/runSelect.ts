@@ -52,8 +52,13 @@ export function runSelect<T>(deps: RunSelectDeps, items: list.ListItem<T>[], tit
       done = true;
       unsub();
       keys.stop();
+      // Collapse the picker out of the transcript — the caller prints the one-line outcome ("switched model ->…",
+      // "resumed …"), so the search box + list would only be leftover clutter. Same erase pattern as the composer.
+      if (lastRows > 0) {
+        screen.up(lastRows - 1);
+        screen.clearBelow();
+      }
       screen.showCursor();
-      screen.write("\n");
       resolve(v);
     };
 

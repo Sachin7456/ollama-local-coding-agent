@@ -2,7 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { renderEvent, renderEventJson, type RenderCtx } from "../src/ui/render.ts";
+import { renderEvent, renderEventJson, previewArgs, type RenderCtx } from "../src/ui/render.ts";
 import { makeTheme } from "../src/ui/theme.ts";
 
 const CTX: RenderCtx = { theme: makeTheme(false), cols: 80, markdown: true };
@@ -23,6 +23,22 @@ test("assistant: markdown text (non-stream); tool calls; nothing while streaming
   );
   assert.ok(calls.includes("→ read_file"));
   assert.equal(renderEvent({ type: "assistant", text: "streamed", toolCalls: [], turn: 1 }, { ...CTX, streaming: true }), "");
+});
+
+test("tool-call preview: a long write_file body collapses to a head + (+N lines); short args stay verbatim", () => {
+  const body = Array.from({ length: 120 }, (_, i) => `<div>row ${i}</div>`).join("\n");
+  const out = renderEvent(
+    { type: "assistant", text: "", toolCalls: [{ id: "1", function: { name: "write_file", arguments: { path: "sun/index.html", content: body } } }], turn: 1 },
+    CTX,
+  );
+  assert.ok(out.includes("→ write_file"));
+  assert.ok(out.includes('"path":"sun/index.html"'), "the path stays fully visible");
+  assert.ok(out.includes("(+120 lines)"), "the body collapses to a line count");
+  assert.ok(!out.includes("<div>row 50</div>"), "the file body is NOT dumped into the transcript");
+  assert.ok(out.split("\n").every((l) => l.length < 400), "the call line stays short");
+  // previewArgs directly: long single-line strings collapse by char count
+  assert.ok(previewArgs({ q: "x".repeat(200) }).includes("(+200 chars)"));
+  assert.equal(previewArgs({ path: "a.txt" }), '{"path":"a.txt"}');
 });
 
 test("tool_result: one-line summary, or a colorized diff", () => {

@@ -16,6 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { projectDir } from "../state/session.ts";
 import type { Tool } from "../tools/tools.ts";
+import { looksLikeSecret } from "../ui/secretMask.ts";
 
 interface MemoryRecord {
   text: string;
@@ -132,6 +133,11 @@ export const rememberTool: Tool = {
   },
   async execute(args, ctx) {
     const fact = typeof args.fact === "string" ? args.fact : "";
+    // Credentials NEVER belong in long-term memory (a plaintext file that gets injected into future prompts).
+    // Field-caught: a model helpfully "remembered" a user's API key. Refuse, and say where secrets do go.
+    if (looksLikeSecret(fact)) {
+      return "Refused: that looks like a credential/API key. Secrets are never stored in long-term memory — put it in the project's .env file instead (and never repeat it in chat).";
+    }
     return addMemory(fact, ctx.cwd) ? `Remembered: ${fact.trim()}` : "Error: 'fact' must be a non-empty string.";
   },
 };

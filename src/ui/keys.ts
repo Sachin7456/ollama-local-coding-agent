@@ -42,6 +42,7 @@ export class NodeKeySource implements KeySource {
   private pasteBuf = "";
   private mouseOn = false;
   private vtReady = false; // win32: the console's VT-input flip is done for this raw-mode session (cheap re-enables)
+  private vtFailed = false; // win32: the flip failed this raw-mode session — don't retry on every enableMouse call
   private mouseBuf = ""; // SGR mouse sequences arrive FRAGMENTED through the keypress parser — reassemble here
 
   private flushPaste(): void {
@@ -150,6 +151,7 @@ export class NodeKeySource implements KeySource {
     if (this.depth > 0 || !this.active) return; // an outer holder still owns raw mode
     this.disableMouse(); // restore native selection before we hand the terminal back
     this.vtReady = false; // releasing raw mode rewrites the console mode — the VT-input flip is gone with it
+    this.vtFailed = false; // a fresh raw session may succeed (different console state) — allow one new attempt
     stdin.off("keypress", this.onKeypress);
     if (stdin.isTTY) {
       stdout.write(PASTE_DISABLE);
@@ -200,6 +202,7 @@ export class NodeKeySource implements KeySource {
         stdout.write(MOUSE_ON);
         return;
       }
+      if (this.vtFailed) return; // the flip failed once this raw session — don't respawn the helper per keypress
       this.mouseOn = true; // reserve the slot; a disableMouse() before the flip lands wins (checked below)
       void enableVtInputWin32().then((r) => {
         debugLog(`MOUSE_ENABLE win32 vt-input flip ${r.ok ? "OK" : "FAILED"} detail=${r.detail} on=${this.mouseOn ? 1 : 0} active=${this.active ? 1 : 0}`, "");
@@ -207,6 +210,7 @@ export class NodeKeySource implements KeySource {
           // flip failed — or raw mode was released while the helper ran (releasing rewrote the console mode, so
           // the flip is void): leave tracking off and vtReady unset so native selection survives
           this.mouseOn = false;
+          if (!r.ok) this.vtFailed = true; // remember the failure — retries would spawn a ~1s helper per attempt
           return;
         }
         this.vtReady = true;

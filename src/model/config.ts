@@ -12,7 +12,9 @@
 //   - "file": a JSON file, so users with different models don't have to edit code.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 /** Sampling tuned for agentic/tool use. Low temperature => stable tool calls. */
 export interface SamplingParams {
@@ -130,9 +132,28 @@ function modelSource(): ModelSource {
   return s === "file" || s === "builtin" ? s : DEFAULT_MODEL_SOURCE;
 }
 
-/** Path to the user model file (when source === "file"). Default ./models.json. */
+/**
+ * Path to the user model file (when source === "file"). An explicit QWEN_HARNESS_MODELS_FILE always wins;
+ * otherwise the same lookup chain as .env — the LAUNCH folder, then ~/.qwen-harness/, then the folder the
+ * harness lives in — so the registry travels with the tool instead of vanishing when you run it elsewhere.
+ */
 function modelsFilePath(): string {
-  return process.env.QWEN_HARNESS_MODELS_FILE ?? "models.json";
+  const explicit = process.env.QWEN_HARNESS_MODELS_FILE;
+  if (explicit) return explicit;
+  const installRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const candidates = [
+    path.resolve("models.json"),
+    path.join(os.homedir(), ".qwen-harness", "models.json"),
+    path.join(installRoot, "models.json"),
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {
+      // unreadable candidate — try the next one
+    }
+  }
+  return "models.json"; // nothing found anywhere — keep the old default so the error message stays helpful
 }
 
 const fileModelCache = new Map<string, Record<string, ModelConfig>>();

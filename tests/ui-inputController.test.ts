@@ -27,8 +27,14 @@ class FakeKeySource implements KeySource {
     this.mouseHandlers.add(h);
     return () => this.mouseHandlers.delete(h);
   }
-  enableMouse(): void {}
-  disableMouse(): void {}
+  enabled = 0;
+  disabled = 0;
+  enableMouse(): void {
+    this.enabled++;
+  }
+  disableMouse(): void {
+    this.disabled++;
+  }
   start(): void {}
   stop(): void {}
   emit(k: Partial<Key>): void {
@@ -49,6 +55,7 @@ class FakeKeySource implements KeySource {
 
 class FakeScreen implements Screen {
   out = "";
+  clears = 0; // clearBelow() calls — dialogs/pickers must ERASE themselves when they close
   columns(): number {
     return 80;
   }
@@ -58,7 +65,9 @@ class FakeScreen implements Screen {
   write(s: string): void {
     this.out += s;
   }
-  clearBelow(): void {}
+  clearBelow(): void {
+    this.clears++;
+  }
   up(): void {}
   moveCursor(): void {}
   cursorTo(): void {}
@@ -242,6 +251,19 @@ test("mouse: press+drag paints an inverse highlight and copies the selection on 
   assert.deepEqual(await p, { kind: "submit", text: "hiz" });
 });
 
+test("mouse: a wheel event RELEASES the mouse to the terminal (native scroll); the next keypress re-arms it", async () => {
+  const keys = new FakeKeySource();
+  const screen = new FakeScreen();
+  const p = readInput({ keys, screen, theme }, { prompt: "> ", history: [], files: () => [], mouse: true, nowFn: () => 1 });
+  const armed = keys.enabled; // enabled once at startup
+  keys.mouse({ button: 64, pressed: true }); // wheel up → hand the mouse back so scrolling works
+  assert.equal(keys.disabled, 1, "wheel released mouse tracking");
+  keys.type("a"); // typing again → re-arm tracking (enableMouse is a no-op when already on)
+  assert.ok(keys.enabled > armed, "keypress re-armed the mouse");
+  keys.emit({ name: "return" });
+  assert.deepEqual(await p, { kind: "submit", text: "a" });
+});
+
 test("mouse: without dragSelect a press+drag never paints or copies (caret still moves on double-click)", async () => {
   const keys = new FakeKeySource();
   const screen = new FakeScreen();
@@ -347,6 +369,22 @@ test("permission dialog renders the preview + choices", async () => {
   await p;
   assert.match(screen.out, /rm -rf tmp/);
   assert.match(screen.out, /Always allow bash/);
+});
+
+test("an ANSWERED permission dialog erases itself from the screen (no leftover menu in the transcript)", async () => {
+  const { p, screen } = runPerm((k) => k.emit({ name: "return" })); // straight Enter → no repaints in between
+  await p;
+  assert.equal(screen.clears, 1, "the only clearBelow is the closing erase of the dialog region");
+  assert.ok(!screen.out.endsWith("\n"), "no stray newline committed after the erase");
+});
+
+test("a CLOSED picker erases itself from the screen (search box + list don't stack in the chat)", async () => {
+  const keys = new FakeKeySource();
+  const screen = new FakeScreen();
+  const p = runSelect({ keys, screen, theme }, items, "Pick:");
+  keys.emit({ name: "return" });
+  assert.equal(await p, "a");
+  assert.equal(screen.clears, 1, "the only clearBelow is the closing erase of the picker region");
 });
 
 const items = [

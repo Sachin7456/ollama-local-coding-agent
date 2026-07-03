@@ -4,8 +4,18 @@
 // process.env before anything reads them. Existing env vars are NOT overwritten, so
 // real environment variables always win. No secrets ship in the repo; .env is
 // git-ignored, and .env.example documents the available keys.
+//
+// LOOKUP ORDER (nearest wins, because already-set keys are never overwritten):
+//   1. the folder you LAUNCH from      (per-project overrides)
+//   2. ~/.qwen-harness/.env            (your global settings)
+//   3. the folder the harness LIVES in (the clone's own .env)
+// Without 2/3, launching from any other directory silently lost every setting —
+// pinned mode, model registry, provider keys — which read as the tool "breaking".
 
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 /** Parse .env text into a key->value map. Pure + testable. */
 export function parseDotEnv(text: string): Record<string, string> {
@@ -49,5 +59,16 @@ export function loadDotEnv(file = ".env"): void {
   }
 }
 
-// Side effect: load ./.env on import so a simple `import "../cli/loadEnv.ts"` works.
-loadDotEnv();
+/** The folder this clone lives in (this file is src/cli/loadEnv.ts → two levels up). */
+export function installRootDir(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+}
+
+/** The .env lookup chain, nearest first (see the header note). Deduped when the launch folder IS the clone. */
+export function dotEnvCandidates(cwd = process.cwd()): string[] {
+  const files = [path.join(cwd, ".env"), path.join(os.homedir(), ".qwen-harness", ".env"), path.join(installRootDir(), ".env")];
+  return [...new Set(files.map((f) => path.resolve(f)))];
+}
+
+// Side effect on import: load the whole chain — earlier files win because existing keys are never overwritten.
+for (const file of dotEnvCandidates()) loadDotEnv(file);

@@ -7,7 +7,8 @@ import path from "node:path";
 import os from "node:os";
 import { parseMdTable, columnWidths, renderMdTable } from "../src/ui/mdTable.ts";
 import { renderMarkdown } from "../src/ui/markdown.ts";
-import { looksLikeSecret, shannonEntropy, maskSecretPreview } from "../src/ui/secretMask.ts";
+import { looksLikeSecret, shannonEntropy, maskSecretPreview, maskSecrets } from "../src/ui/secretMask.ts";
+import { rememberTool } from "../src/state/memory.ts";
 import { snapshotBeforeWrite, listCheckpoints, rewindPoints, rewindTo } from "../src/state/checkpoints.ts";
 import { makeTheme } from "../src/ui/theme.ts";
 import { stripAnsi, stringWidth } from "../src/ui/width.ts";
@@ -52,6 +53,32 @@ test("looksLikeSecret: known shapes, entropy+context; prose passes", () => {
   assert.ok(looksLikeSecret("api_key: " + "Zx9Qw2Ke8Rt4Yu7Io1" + "Pl5Ah3Sd6Fg0Hj2Kl4"));
   assert.equal(looksLikeSecret("please refactor the parser and add tests"), false);
   assert.equal(looksLikeSecret("the quick brown fox jumps over the lazy dog repeatedly"), false);
+});
+
+test("looksLikeSecret: provider-prefixed keys and 'ye ek key h' phrasing (the field case) are caught", () => {
+  // concatenated fixtures — the repo's own static secret scan must never see a token-shaped literal
+  const groq = "gsk_" + "rNabCIkSXphdYzZn3EM7WGdyb3FY";
+  assert.ok(looksLikeSecret(groq));
+  assert.ok(looksLikeSecret(groq + " ye ek key h")); // typed-in-chat phrasing, no 'api key' context word needed
+  assert.ok(looksLikeSecret("hf_" + "AbCdEfGhIjKlMnOpQrStUvWx"));
+  assert.ok(looksLikeSecret("csk-" + "abcdEFGH1234ijkl5678MNOP"));
+  assert.ok(looksLikeSecret("nvapi-" + "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8"));
+});
+
+test("maskSecrets: masks only the token, keeps the surrounding words (echo/title/replay surface)", () => {
+  const groq = "gsk_" + "rNabCIkSXphdYzZn3EM7WGdyb3FYl7M6vYeh";
+  const masked = maskSecrets(groq + " ye ek key h");
+  assert.ok(!masked.includes(groq), "the raw token is gone");
+  assert.ok(masked.includes("ye ek key h"), "the words around it survive");
+  assert.ok(masked.includes("…"), "replaced by the head…****…tail preview");
+  assert.equal(maskSecrets("please refactor the parser"), "please refactor the parser"); // prose untouched
+});
+
+test("remember tool REFUSES credentials (they must never reach the plaintext memory file)", async () => {
+  const groq = "gsk_" + "rNabCIkSXphdYzZn3EM7WGdyb3FYl7M6vYeh";
+  const res = await rememberTool.execute({ fact: `User shared an API key: ${groq}` }, { cwd: os.tmpdir() } as never);
+  assert.match(String(res), /^Refused:/);
+  assert.ok(!String(res).includes(groq.slice(4)), "the refusal itself does not repeat the token");
 });
 
 test("shannonEntropy + maskSecretPreview basics", () => {

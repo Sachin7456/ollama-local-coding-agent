@@ -56,8 +56,13 @@ export function permissionPrompt(deps: PermPromptDeps, info: PermPromptInfo): Pr
       done = true;
       unsub();
       keys.stop();
+      // Collapse the dialog out of the transcript — an answered prompt has no business staying on screen (the
+      // tool's own `↳ [allow] …` result line is the durable receipt). Same erase pattern as the composer.
+      if (lastRows > 0) {
+        screen.up(lastRows - 1);
+        screen.clearBelow();
+      }
       screen.showCursor();
-      screen.write("\n");
       resolve(choice);
     };
 

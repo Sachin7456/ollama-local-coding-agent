@@ -20,6 +20,27 @@ export interface RenderCtx {
 }
 
 /** One JSON object per agent event (for `--output-format json` / scripts / piping). PURE. */
+/**
+ * One-line preview of a tool call's arguments. Long string values (a write_file body, a big edit) collapse to a
+ * short head plus a dim-able "… (+N lines)" — the CALL line should say WHAT is happening, the result's diff block
+ * already shows the change itself. Display-only: the tool receives the full arguments untouched.
+ */
+export function previewArgs(args: unknown): string {
+  if (!args || typeof args !== "object") return JSON.stringify(args ?? {});
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(args as Record<string, unknown>)) {
+    if (typeof v === "string" && v.length > 96) {
+      const lines = v.split("\n").length;
+      const head = JSON.stringify(v.slice(0, 48)); // JSON-escape the head so newlines/quotes stay one-line-safe
+      parts.push(`"${k}":${head.slice(0, -1)}…" (+${lines > 1 ? `${lines} lines` : `${v.length} chars`})`);
+    } else {
+      parts.push(`"${k}":${JSON.stringify(v)}`);
+    }
+  }
+  const s = `{${parts.join(",")}}`;
+  return s.length > 240 ? s.slice(0, 240) + "…}" : s;
+}
+
 export function renderEventJson(e: AgentEvent): string {
   return JSON.stringify(e);
 }
@@ -32,7 +53,7 @@ export function renderEvent(e: AgentEvent, ctx: RenderCtx): string {
   if (e.type === "assistant") {
     if (e.toolCalls.length > 0) {
       // leading blank: every step block breathes (results carry a trailing blank too — generous, readable air)
-      return pfx("\n" + e.toolCalls.map((c) => t.tool(`  → ${c.function.name}(${JSON.stringify(c.function.arguments)})`)).join("\n"));
+      return pfx("\n" + e.toolCalls.map((c) => t.tool(`  → ${c.function.name}(${previewArgs(c.function.arguments)})`)).join("\n"));
     }
     if (ctx.streaming) return ""; // text already streamed live
     const text = e.text.trim();
