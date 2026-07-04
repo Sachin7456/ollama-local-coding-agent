@@ -296,6 +296,54 @@ test("ghost-text: Tab accepts the history suggestion (and a bare Tab inserts not
   assert.deepEqual(await bare, { kind: "submit", text: "xyz" });
 });
 
+test("next-step suggestions: empty line shows the model's suggestion; Tab cycles; Right fills it in (editable)", async () => {
+  const keys = new FakeKeySource();
+  const screen = new FakeScreen();
+  const p = readInput(
+    { keys, screen, theme },
+    { prompt: "> ", history: [], files: () => [], suggestions: ["Add dark mode", "Write tests", "Deploy it"] },
+  );
+  assert.match(screen.out, /Add dark mode/); // shown as ghost on the empty line
+  assert.match(screen.out, /Tab: next suggestion \(1\/3\)/);
+  screen.out = "";
+  keys.emit({ name: "tab" }); // cycle to #2
+  assert.match(screen.out, /Write tests/);
+  keys.emit({ name: "right" }); // accept #2 into the buffer (does NOT submit)
+  keys.type("!"); // still editable
+  keys.emit({ name: "return" });
+  assert.deepEqual(await p, { kind: "submit", text: "Write tests!" });
+});
+
+test("next-step suggestions: onControl injects them AFTER the composer opened (empty line updates live)", async () => {
+  const keys = new FakeKeySource();
+  const screen = new FakeScreen();
+  let ctl: { setSuggestions: (s: string[]) => void } | null = null;
+  const p = readInput(
+    { keys, screen, theme },
+    { prompt: "> ", history: [], files: () => [], onControl: (c) => (ctl = c) },
+  );
+  assert.ok(ctl, "control handed to the caller synchronously");
+  assert.doesNotMatch(screen.out, /Refactor the parser/); // none yet
+  screen.out = "";
+  ctl!.setSuggestions(["Refactor the parser", "Add tests"]); // arrive late → injected + repainted
+  assert.match(screen.out, /Refactor the parser/);
+  keys.emit({ name: "right" }); // accept it
+  keys.emit({ name: "return" });
+  assert.deepEqual(await p, { kind: "submit", text: "Refactor the parser" });
+});
+
+test("next-step suggestions: as soon as you type, ghost falls back to history (not the suggestions)", async () => {
+  const { p } = run(
+    (k) => {
+      k.type("git s");
+      k.emit({ name: "tab" }); // completes from history, not from the suggestions
+      k.emit({ name: "return" });
+    },
+    { history: ["git status"] },
+  );
+  assert.deepEqual(await p, { kind: "submit", text: "git status" });
+});
+
 test("ghost-text: Right accepts the history suggestion", async () => {
   const { p } = run(
     (k) => {
@@ -340,6 +388,27 @@ test("Shift+Tab cycles the mode live (buffer preserved) via onModeCycle", async 
   assert.deepEqual(await p, { kind: "submit", text: "hi" }); // buffer kept across the cycle
   assert.equal(cycles, 1);
   assert.match(screen.out, /MODE=plan/); // refreshed status painted
+});
+
+test("Shift+Tab refreshes BOTH mode badges when onModeCycle returns both lines (stale bottom line looked dead)", async () => {
+  const keys = new FakeKeySource();
+  const screen = new FakeScreen();
+  const p = readInput(
+    { keys, screen, theme },
+    {
+      prompt: "> ",
+      statusLine: "TOP=default",
+      footerLine: "BOTTOM=default",
+      history: [],
+      files: () => [],
+      onModeCycle: () => ({ statusLine: "TOP=acceptEdits", footerLine: "BOTTOM=acceptEdits" }),
+    },
+  );
+  keys.emit({ name: "tab", shift: true });
+  assert.match(screen.out, /TOP=acceptEdits/);
+  assert.match(screen.out, /BOTTOM=acceptEdits/); // the bottom status updates in the SAME keystroke
+  keys.emit({ name: "return" });
+  assert.equal((await p).kind, "submit");
 });
 
 const runPerm = (drive: (k: FakeKeySource) => void, info: { toolName: string; preview?: string } = { toolName: "bash" }) => {

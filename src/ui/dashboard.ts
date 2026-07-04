@@ -4,11 +4,36 @@
 
 import { type Theme, makeTheme } from "./theme.ts";
 import { compactTokens } from "./statusline.ts";
+import { truncateToWidth } from "./width.ts";
 
 export interface AgentStat {
   label: string;
   tokens: number; // tokens used by this agent so far
   done: boolean;
+}
+
+export interface SubagentRow {
+  label: string;
+  task: string;
+  tokens: number;
+  done: boolean;
+}
+
+/**
+ * The LIVE subagent panel (pinned in the footer during a multi-agent turn): a header + one row per worker showing
+ * its task, a running token count, and a ✓ when it finishes. Pure → returns the lines; the caller pins them.
+ */
+export function renderSubagentPanel(agents: SubagentRow[], cols: number, theme: Theme = makeTheme(false)): string[] {
+  if (agents.length === 0) return [];
+  const done = agents.filter((a) => a.done).length;
+  const lines = [theme.dim(`  subagents (${done}/${agents.length}):`)];
+  const taskWidth = Math.max(16, cols - 26);
+  for (const a of agents) {
+    const glyph = a.done ? theme.ok("✓") : theme.accent("▸");
+    const tok = a.tokens > 0 ? theme.dim(` · ${compactTokens(a.tokens)} tok`) : a.done ? "" : theme.dim(" · …");
+    lines.push(`  ${glyph} ${theme.accent(a.label)}  ${truncateToWidth(a.task, taskWidth)}${tok}`);
+  }
+  return lines;
 }
 
 export interface DashboardTotals {

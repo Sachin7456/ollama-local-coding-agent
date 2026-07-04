@@ -18,11 +18,16 @@ test("estimateCost: 0 without a price; priced per million", () => {
   assert.equal(estimateCost(t, { inPerM: 3, outPerM: 15 }), 3 + 7.5);
 });
 
-test("formatUsage: local = free; with price = labeled estimate + grouped numbers", () => {
+test("formatUsage: local = free; remote (no price) = 'not tracked'; with price = labeled estimate", () => {
   const t = { input: 12345, output: 6789, turns: 2 };
-  const local = formatUsage(t);
+  const local = formatUsage(t, { local: true });
   assert.match(local, /2 turn\(s\)/);
   assert.match(local, /12,345 in \/ 6,789 out/);
-  assert.match(local, /free/);
+  assert.match(local, /local model — free/);
+  // a REMOTE model does cost money — we say "not tracked", NOT "free" (the field-caught bug)
+  const remote = formatUsage(t, { local: false });
+  assert.match(remote, /not tracked \(remote model/);
+  assert.doesNotMatch(remote, /free/);
   assert.match(formatUsage(t, { price: { inPerM: 3, outPerM: 15 } }), /\$[\d.]+ \(estimate\)/);
+  assert.match(formatUsage(t), /free/); // default (no opts) stays local-free for back-compat
 });

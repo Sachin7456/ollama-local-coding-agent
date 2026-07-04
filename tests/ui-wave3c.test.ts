@@ -39,7 +39,7 @@ test("columnWidths: natural fit kept; shrinks widest column to fit narrow termin
 
 test("renderMdTable + renderMarkdown wire-up: box drawing, rows within width", () => {
   const out = renderMarkdown(MD, makeTheme(false), 40);
-  assert.ok(out.includes("┌") && out.includes("┴") && out.includes("alice"));
+  assert.ok(out.includes("╭") && out.includes("┴") && out.includes("alice")); // rounded outer corners, square junctions
   for (const line of out.split("\n")) assert.ok(stringWidth(line) <= 40, `line fits: ${line}`);
   const themed = renderMarkdown(MD, makeTheme(true), 60);
   assert.ok(stripAnsi(themed).includes("alice"));

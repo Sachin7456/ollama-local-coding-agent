@@ -21,6 +21,7 @@ import { PermissionEngine } from "../permissions/permissions.ts";
 import { runAgent, type AgentEvent, type AgentResult, type AskHandler } from "../agent/agent.ts";
 import type { ChatMessage } from "../model/ollamaClient.ts";
 import type { CompactionOptions } from "../state/compaction.ts";
+import { resolveModel } from "../model/config.ts";
 import { Semaphore } from "../orchestration/gate.ts";
 
 const ORCHESTRATOR_PROMPT = `You are the ORCHESTRATOR. You coordinate a team of worker agents.
@@ -107,6 +108,10 @@ export function makeSpawnAgentsTool(deps: OrchestratorDeps): Tool {
               onAsk: deps.onAsk,
               onEvent: deps.onEvent ? (ev) => deps.onEvent!(`worker#${i + 1}`, ev) : undefined,
               maxTurns: deps.maxWorkerTurns ?? 8,
+              // Give workers a compaction config so they (a) auto-trim their own long contexts and (b) EMIT the
+              // per-generation context event that carries token counts — without it the dashboard/live panel shows
+              // each worker as 0 tokens (the context event is gated on compaction.numCtx).
+              compaction: { numCtx: resolveModel(deps.workerModel).numCtx, threshold: 0.75, keepRecent: 6, toolResultCap: 2000 },
               signal: deps.signal,
             });
           } catch (err) {

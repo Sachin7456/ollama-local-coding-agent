@@ -15,8 +15,14 @@ export interface RunSelectDeps {
   theme: Theme;
 }
 
-export function runSelect<T>(deps: RunSelectDeps, items: list.ListItem<T>[], title?: string): Promise<T | null> {
+export interface RunSelectOpts {
+  preview?: string; // rendered above the list (e.g. a plan box) — vanishes with the picker on close
+  filterable?: boolean; // show the ⌕ search box + type-to-filter (default true); false for short fixed menus
+}
+
+export function runSelect<T>(deps: RunSelectDeps, items: list.ListItem<T>[], title?: string, opts: RunSelectOpts = {}): Promise<T | null> {
   const { keys, screen, theme } = deps;
+  const filterable = opts.filterable !== false;
   return new Promise<T | null>((resolve) => {
     let state = list.makeList(items);
     let lastRows = 0;
@@ -24,10 +30,11 @@ export function runSelect<T>(deps: RunSelectDeps, items: list.ListItem<T>[], tit
     const build = (): string => {
       const boxW = Math.min(Math.max(24, screen.columns() - 2), 72);
       const parts: string[] = [];
+      if (opts.preview) parts.push(opts.preview);
       if (title) parts.push(theme.accent(title));
-      parts.push(searchBox(state.filter, boxW, theme)); // rounded ⌕ Search… box
+      if (filterable) parts.push(searchBox(state.filter, boxW, theme)); // rounded ⌕ Search… box
       parts.push(list.renderList(state, theme));
-      parts.push(theme.dim("↑/↓ move · type to filter · Enter select · Esc cancel"));
+      parts.push(theme.dim(filterable ? "↑/↓ move · type to filter · Enter select · Esc cancel" : "↑/↓ move · Enter select · Esc cancel"));
       return parts.join("\n");
     };
     const countRows = (content: string): number => {
@@ -64,6 +71,9 @@ export function runSelect<T>(deps: RunSelectDeps, items: list.ListItem<T>[], tit
 
     const onKey = (k: Key): void => {
       if (k.ctrl && k.name === "c") return finish(null);
+      // Non-filterable menus ignore printable characters (a stray letter must not filter a 3-option approve to
+      // empty) — only navigation / select / cancel keys are meaningful.
+      if (!filterable && k.sequence && k.sequence.length === 1 && !k.ctrl && !k.meta && k.name !== "return" && k.name !== "escape") return;
       const r = list.applyKey(state, k); // ↑/↓ · type-to-filter · Enter · Esc
       if (r.cancelled) return finish(null);
       if (r.chosen !== undefined) return finish(r.chosen);

@@ -219,10 +219,31 @@ can close this one.)
 cd path/to/qwen-harness
 ```
 
-**Step 3 — Launch the assistant:**
+**Step 3 — Launch the assistant.** On **Windows, `.\qwen.cmd` is the best way to run it** — with it, Ctrl+C cancels
+just the running request and keeps your session open, whereas `npm start` closes the whole app on the first Ctrl+C.
 ```
+# Windows (recommended)
+.\qwen.cmd
+
+# any platform
 npm start
 ```
+
+**All the ways to run** (use `.\qwen.cmd <args>` on Windows, or `npm start -- <args>` anywhere):
+
+| Command | What it does |
+|---------|--------------|
+| `.\qwen.cmd` | start an interactive chat |
+| `.\qwen.cmd "fix the bug in main.py"` | one-and-done: run a single task, then exit |
+| `.\qwen.cmd --model deepseek-reasoner` | start with a specific model (or `-m`) |
+| `.\qwen.cmd --multi --model A --worker B "task"` | teamwork mode: orchestrator + worker |
+| `.\qwen.cmd --resume <id>` | continue a past session (or `-r`) |
+| `.\qwen.cmd --list-sessions` | list your saved sessions |
+| `.\qwen.cmd --mode acceptEdits "task"` | start in a permission mode (default / acceptEdits / plan / bypass) |
+| `.\qwen.cmd --max-turns 20 "task"` | cap how many steps a one-shot task may take |
+| `.\qwen.cmd "task" --output-format json` | machine-readable output for scripts/pipes (or `--json`) |
+
+> With `npm start` the flags go **after `--`**, e.g. `npm start -- --model deepseek-reasoner "task"`.
 
 You'll see a few lines like these:
 ```
@@ -245,6 +266,29 @@ context window is.
 > Answers render as colorized Markdown; edits show a colored diff with a **`+N -N`** added/removed summary.
 > Type **`/help`** any time. Prefer plain text / the classic line editor? Set `NO_COLOR=1` (or `/theme never`), and
 > use `QWEN_HARNESS_PLAIN_INPUT=1` for the plain readline REPL (Tab-complete + ↑/↓ history).
+
+### Settings you can tweak (`.env` — all optional)
+
+Copy `.env.example` to `.env` and set any of these (the full list with defaults lives in `.env.example`):
+
+| Setting | What it does |
+|---------|--------------|
+| `QWEN_HARNESS_MODEL_SOURCE=file` | load models from your `models.json` (needed for remote / compat models) |
+| `HARNESS_MODEL=<tag>` | which model to start with |
+| `QWEN_HARNESS_MOUSE=1` | mouse: double-click to move the caret + wheel-scroll |
+| `QWEN_HARNESS_NOTIFY_AFTER=<sec>` | bell after a turn longer than N seconds (`0` = every turn; default `6`) |
+| `QWEN_HARNESS_PLAIN_INPUT=1` | plain readline REPL instead of the rich editor |
+| `QWEN_HARNESS_NO_PIN=1` | don't pin the composer at the bottom |
+| `QWEN_HARNESS_DRAG_SELECT=1` | experimental in-app drag-selection + copy |
+| `QWEN_HARNESS_SCROLLBACK=<lines>` | history kept for the resize/redraw replay (default `1500000`) |
+| `QWEN_HARNESS_NO_SUGGEST=1` | turn off the next-step suggestions |
+| `QWEN_HARNESS_SANDBOX="<cmd>"` | run every bash command inside a sandbox wrapper (Linux/macOS) |
+| `QWEN_HARNESS_DIR=<path>` | where sessions + memory live (default `~/.qwen-harness`) |
+| `NO_COLOR=1` | disable all colors |
+
+> **Recommended for the best experience:** `QWEN_HARNESS_MODEL_SOURCE=file`, `QWEN_HARNESS_MOUSE=1`,
+> `QWEN_HARNESS_NOTIFY_AFTER=0`, plus your `HARNESS_MODEL`. The **pinned composer and rich editor are already on by
+> default** — no flag needed.
 
 ---
 
@@ -271,6 +315,15 @@ Your notes are a short shopping / reminder list.
 
 To **cancel a running task**, press **Ctrl+C** — it stops the request and brings you back to
 the prompt. To leave, type `/exit` (or press Ctrl+C at an empty prompt, or Ctrl+D).
+
+### When the agent asks YOU a question
+
+Sometimes the agent needs a decision only you can make — which library to use, which
+approach to try first, a preference that changes the plan. It will pop up a small
+question with **2–4 choices**; use ↑/↓ and Enter to pick (Space to toggle several when
+it's a multi-select), or choose **"Something else"** to type your own answer. Press Esc
+to skip and let it decide. The question is only ever for gathering information — the
+agent won't use it to hand you work.
 
 ### Using the mouse (optional)
 
@@ -474,6 +527,8 @@ then exits.
 | (in chat) run a shell command | `!ls -la` |
 | (in chat) change mode | `/mode acceptEdits` (or bare `/mode` to cycle) |
 | (in chat) list chats | `/sessions` |
+| (in chat) see all keyboard shortcuts | `/keys` |
+| (in chat) review this session's file changes | `/diff` |
 | (in chat) start fresh | `/new` |
 | (in chat) quit | `/exit` |
 | Mouse: move the cursor | double-click in your line (`QWEN_HARNESS_MOUSE=1`) |

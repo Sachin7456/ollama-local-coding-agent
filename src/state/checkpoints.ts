@@ -64,6 +64,47 @@ export function snapshotBeforeWrite(cwd: string, sessionId: string, task: string
   }
 }
 
+export interface SessionFileState {
+  file: string; // absolute path
+  before: string | null; // original content before this session first touched it (null = created this session)
+  after: string | null; // current content on disk (null = deleted)
+}
+
+/**
+ * Every file this session touched, with its ORIGINAL content (the earliest snapshot's blob — pre-session state) and
+ * its CURRENT on-disk content. Powers `/diff`: computeLineDiff(before, after) per file shows the whole session's
+ * net change. A null `before` means the file was created this session; a null `after` means it was deleted.
+ */
+export function sessionFileStates(cwd: string, sessionId: string): SessionFileState[] {
+  const firstByFile = new Map<string, CheckpointEntry>();
+  for (const e of listCheckpoints(cwd, sessionId)) if (!firstByFile.has(e.file)) firstByFile.set(e.file, e);
+  let dir: string;
+  try {
+    dir = ckDir(cwd, sessionId);
+  } catch {
+    return [];
+  }
+  const out: SessionFileState[] = [];
+  for (const [file, e] of firstByFile) {
+    let before: string | null = null;
+    if (e.blob) {
+      try {
+        before = fs.readFileSync(path.join(dir, e.blob), "utf8");
+      } catch {
+        before = null; // blob missing → treat as created
+      }
+    }
+    let after: string | null = null;
+    try {
+      after = fs.readFileSync(file, "utf8");
+    } catch {
+      after = null; // gone → deleted
+    }
+    out.push({ file, before, after });
+  }
+  return out;
+}
+
 /** Distinct rewind points (one per TASK, anchored at its first seq), newest first — the picker rows. */
 export function rewindPoints(cwd: string, sessionId: string): { seq: number; label: string; at: string }[] {
   const seen = new Map<string, { seq: number; label: string; at: string }>();

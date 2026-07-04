@@ -8,6 +8,12 @@ import { wrap } from "./width.ts";
 import { highlightLine, langSpec } from "./highlight.ts";
 import { linkifyMarkdown } from "./osc8.ts";
 import { parseMdTable, renderMdTable } from "./mdTable.ts";
+import { isErDiagram, parseErDiagram, renderErDiagram } from "./erDiagram.ts";
+
+/** Fence languages we render as a diagram (Mermaid `erDiagram`, or an `er`/`erd` shorthand). */
+function isDiagramLang(lang: string): boolean {
+  return /^(mermaid|er|erd)$/i.test(lang.trim());
+}
 
 /** Apply inline styles: links, `code`, **bold**, *italic*. Order matters (links + code first, bold before italic). */
 export function renderInline(s: string, theme: Theme = makeTheme(false), links = false): string {
@@ -23,6 +29,7 @@ export function renderMarkdown(md: string, theme: Theme = makeTheme(false), cols
   const links = theme.enabled; // OSC-8 hyperlinks only when the terminal is styled (a safe capability proxy)
   let inFence = false;
   let fenceLang = "";
+  let diagramBuf: string[] = []; // buffers a diagram fence's body until it closes
   const src = md.split("\n");
   for (let li = 0; li < src.length; li++) {
     const line = src[li];
@@ -37,15 +44,25 @@ export function renderMarkdown(md: string, theme: Theme = makeTheme(false), cols
     const fence = /^\s*```(.*)$/.exec(line);
     if (fence) {
       if (inFence) {
+        // closing fence: if it was a diagram fence, render the buffered body as an ER diagram
+        if (isDiagramLang(fenceLang) && isErDiagram(diagramBuf.join("\n"))) {
+          out.push(renderErDiagram(parseErDiagram(diagramBuf.join("\n")), cols, theme));
+        }
         inFence = false;
         fenceLang = "";
+        diagramBuf = [];
       } else {
         inFence = true;
         fenceLang = fence[1].trim(); // remember the language for highlighting; the marker line itself is dropped
+        diagramBuf = [];
       }
       continue;
     }
     if (inFence) {
+      if (isDiagramLang(fenceLang)) {
+        diagramBuf.push(line); // buffer the diagram body; render it whole when the fence closes
+        continue;
+      }
       const spec = theme.enabled ? langSpec(fenceLang) : null;
       out.push(spec ? highlightLine(line, spec, theme) : theme.code(line));
       continue;

@@ -13,6 +13,16 @@ test("suggests the most-recent history entry that extends the prefix", () => {
   assert.equal(suggest("run tests", hist), ""); // exact (not strictly longer) → nothing
 });
 
+test("ranks matches by relevance to the current chat context (not just recency)", () => {
+  // both extend "add "; without context the NEWER one wins; with a weather-ish context the weather one wins
+  const hist = ["add drag and drop sequencing", "add a weather widget to the planner"];
+  assert.equal(suggest("add ", hist), "a weather widget to the planner"); // newest match, no context
+  // context talks about drag/sequencing → the drag suggestion becomes most relevant despite being older
+  assert.equal(suggest("add ", hist, [], "the drag handle reorders todo items by sequencing"), "drag and drop sequencing");
+  // context about weather keeps the weather suggestion
+  assert.equal(suggest("add ", hist, [], "fetch the weather forecast for the planner widget"), "a weather widget to the planner");
+});
+
 test("falls back to slash-command completion", () => {
   const cmds = ["mode", "model", "compact"];
   assert.equal(suggest("/mod", [], cmds), "e"); // first match "mode"

@@ -13,7 +13,7 @@ export class ScrollTail {
   private lineCount = 0;
   private readonly maxLines: number;
 
-  constructor(maxLines = 400) {
+  constructor(maxLines = 5000) {
     this.maxLines = Math.max(1, maxLines);
   }
 

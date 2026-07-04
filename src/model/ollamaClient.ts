@@ -248,6 +248,9 @@ export class OllamaClient implements ModelClient {
     let promptTokens = 0;
     let evalTokens = 0;
     let lastRaw: unknown = null;
+    let thinkOpen = false; // reasoning models stream `message.thinking` in a SEPARATE field; we re-wrap it as inline
+    // `<think>…</think>` deltas so the UI's one think-filter handles every source uniformly (and it's a no-op for
+    // models that never send a thinking field — auto-detected per chunk, nothing forced on the request).
 
     const handleLine = (line: string): void => {
       const trimmed = line.trim();
@@ -261,7 +264,18 @@ export class OllamaClient implements ModelClient {
       lastRaw = obj;
       const msg = obj.message as Record<string, unknown> | undefined;
       if (msg) {
+        if (typeof msg.thinking === "string" && msg.thinking.length > 0) {
+          if (!thinkOpen) {
+            onDelta("<think>");
+            thinkOpen = true;
+          }
+          onDelta(msg.thinking); // reasoning is NOT added to `text` (the final answer) — display-only
+        }
         if (typeof msg.content === "string" && msg.content.length > 0) {
+          if (thinkOpen) {
+            onDelta("</think>");
+            thinkOpen = false;
+          }
           text += msg.content;
           onDelta(msg.content);
         }
@@ -293,6 +307,7 @@ export class OllamaClient implements ModelClient {
     } finally {
       wd.clear();
     }
+    if (thinkOpen) onDelta("</think>"); // close a think block that never saw a following content chunk
 
     return {
       text,

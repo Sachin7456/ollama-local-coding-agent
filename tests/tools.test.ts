@@ -16,6 +16,9 @@ import {
   FIND_FILES_MAX_RESULTS,
   powershellTool,
   todoWriteTool,
+  presentPlanTool,
+  askUserTool,
+  createFullRegistry,
   type ToolContext,
 } from "../src/tools/tools.ts";
 
@@ -35,6 +38,37 @@ test("todo_write: renders a checklist; validates content + status", async () => 
   assert.match(await todoWriteTool.execute({ todos: [{ content: "x", status: "bogus" }] }, { cwd: "." }), /Error: todo #1 'status'/);
   assert.match(await todoWriteTool.execute({ todos: "nope" as unknown as [] }, { cwd: "." }), /must be an array/);
   assert.equal(todoWriteTool.readOnly, true); // planning tool → auto-allowed
+});
+
+test("present_plan: numbered steps with indented notes; validates input; registered + read-only", async () => {
+  const out = await presentPlanTool.execute(
+    { title: "Merge Todo + Weather", steps: [{ step: "Create merged-app files", note: "copy both apps, one index.html" }, { step: "Detect outgoing tasks" }] },
+    { cwd: "." },
+  );
+  assert.match(out, /^PLAN — Merge Todo \+ Weather/);
+  assert.match(out, /1\. Create merged-app files/);
+  assert.match(out, /   copy both apps, one index\.html/); // the note rides under its step, indented
+  assert.match(out, /2\. Detect outgoing tasks/);
+  assert.match(await presentPlanTool.execute({ steps: [] }, { cwd: "." }), /Error: 'steps' must be a non-empty/);
+  assert.match(await presentPlanTool.execute({ steps: [{ step: "" }] }, { cwd: "." }), /Error: step #1 needs/);
+  assert.equal(presentPlanTool.readOnly, true); // presenting a plan is allowed even in plan mode
+  assert.ok(createFullRegistry().get("present_plan"), "registered in the full registry");
+});
+
+test("ask_user: routes to ctx.askUser; headless fallback; validates; read-only + registered", async () => {
+  // interactive: the answer comes back to the model
+  const answered = await askUserTool.execute(
+    { question: "Which API?", options: [{ label: "Open-Meteo" }, { label: "OpenWeather" }] },
+    { cwd: ".", askUser: async (q) => `${q.options?.length ?? 0} opts → Open-Meteo` } as unknown as ToolContext,
+  );
+  assert.match(answered, /The user answered: 2 opts → Open-Meteo/);
+  // dismissed (empty answer) → guidance, not an error
+  assert.match(await askUserTool.execute({ question: "x?" }, { cwd: ".", askUser: async () => "" } as unknown as ToolContext), /best judgment/);
+  // headless (no askUser) → safe assume-and-continue message
+  assert.match(await askUserTool.execute({ question: "x?" }, { cwd: "." }), /No interactive user/);
+  assert.match(await askUserTool.execute({ question: "" }, { cwd: "." }), /Error: 'question'/);
+  assert.equal(askUserTool.readOnly, true); // info gathering → auto-allowed
+  assert.ok(createFullRegistry().get("ask_user"), "registered in the full registry");
 });
 
 before(async () => {

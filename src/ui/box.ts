@@ -2,7 +2,7 @@
 // later, the pinned composer. Width-aware (ANSI-safe via stringWidth). Unit-testable — no terminal.
 
 import { type Theme, makeTheme } from "./theme.ts";
-import { stringWidth } from "./width.ts";
+import { stringWidth, truncateToWidth } from "./width.ts";
 
 const TL = "╭";
 const TR = "╮";
@@ -16,7 +16,10 @@ export function roundBox(content: string, width: number, theme: Theme = makeThem
   const inner = Math.max(2, width) - 2; // columns available between the │ borders
   const top = theme.dim(TL + H.repeat(inner) + TR);
   const bot = theme.dim(BL + H.repeat(inner) + BR);
-  const rows = content.split("\n").map((line) => {
+  const rows = content.split("\n").map((raw) => {
+    // Safety net: a line longer than the inner width would spill past the right border (callers are supposed to wrap,
+    // but not all do — e.g. a long compaction-stats line). Truncate over-long lines so the box is always intact.
+    const line = stringWidth(raw) > inner - 1 ? truncateToWidth(raw, inner - 1) : raw;
     const pad = Math.max(0, inner - 1 - stringWidth(line));
     return theme.dim(V) + " " + line + " ".repeat(pad) + theme.dim(V);
   });

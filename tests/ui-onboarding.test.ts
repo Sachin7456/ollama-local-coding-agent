@@ -2,8 +2,18 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { firstRunTips, ONBOARD_MARKER } from "../src/ui/onboarding.ts";
+import { firstRunTips, shortcutsHelp, ONBOARD_MARKER } from "../src/ui/onboarding.ts";
 import { makeTheme } from "../src/ui/theme.ts";
+
+test("shortcutsHelp: grouped reference lists the key shortcuts + gestures", () => {
+  const s = shortcutsHelp(makeTheme(false));
+  assert.match(s, /Keyboard shortcuts/);
+  assert.match(s, /Shift\+Tab/);
+  assert.match(s, /Ctrl\+R/);
+  assert.match(s, /double-click/);
+  assert.match(s, /Shift\+drag/);
+  assert.ok(shortcutsHelp(makeTheme(true)).includes("\x1b["), "themed adds ANSI");
+});
 
 test("firstRunTips: plain text mentions the key comforts", () => {
   const t = firstRunTips(makeTheme(false));

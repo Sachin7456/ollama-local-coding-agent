@@ -34,6 +34,46 @@ export function markOnboarded(): void {
   }
 }
 
+/** A grouped keyboard-shortcut + gesture reference (the `/keys` command / `?`). Pure. */
+export function shortcutsHelp(theme: Theme = makeTheme(false)): string {
+  const groups: [string, [string, string][]][] = [
+    [
+      "Editing",
+      [
+        ["→ / End / Tab", "accept the grey ghost-text suggestion"],
+        ["Tab (empty line)", "cycle the model's next-step suggestions"],
+        ["Ctrl+R", "search your command history"],
+        ["Ctrl+Z / Ctrl+_", "undo / redo in the line"],
+        ["Ctrl+S", "stash the draft (press again to restore)"],
+        ["Esc Esc", "clear a non-empty line"],
+      ],
+    ],
+    [
+      "Modes & flow",
+      [
+        ["Shift+Tab", "cycle permission mode (default / acceptEdits / plan)"],
+        ["Ctrl+C", "cancel the running task · clear the line · twice on empty = exit"],
+        ["Ctrl+B / Ctrl+L", "redraw the screen (clears leftover junk)"],
+        ["@name", "mention a file · /cmd — commands · !cmd — run a shell command"],
+      ],
+    ],
+    [
+      "Mouse (QWEN_HARNESS_MOUSE=1)",
+      [
+        ["double-click", "move the cursor"],
+        ["Shift+drag", "select text natively at the prompt"],
+        ["wheel", "scroll (native)"],
+      ],
+    ],
+  ];
+  const out: string[] = [theme.accent("Keyboard shortcuts & gestures")];
+  for (const [title, rows] of groups) {
+    out.push("", theme.dim(title));
+    for (const [key, desc] of rows) out.push(`  ${theme.accent(key.padEnd(18))} ${theme.dim(desc)}`);
+  }
+  return out.join("\n");
+}
+
 /** The one-time tips block. Dim so it reads as a hint, not output. Plain when the theme is disabled. */
 export function firstRunTips(theme: Theme = makeTheme(false)): string {
   const lines = [

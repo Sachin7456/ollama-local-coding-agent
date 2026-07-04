@@ -6,9 +6,13 @@ import { looksLikeDiff, renderDiff, diffStats, formatDiffStat, computeLineDiff, 
 import { makeTheme } from "../src/ui/theme.ts";
 import { stripAnsi } from "../src/ui/width.ts";
 
-test("looksLikeDiff: hunk header or multiple +/- lines", () => {
+test("looksLikeDiff: real diff structure only (hunk header / git banner / ---+++ pair)", () => {
   assert.equal(looksLikeDiff("@@ -1,2 +1,3 @@\n context"), true);
-  assert.equal(looksLikeDiff("+added\n-removed"), true);
+  assert.equal(looksLikeDiff("diff --git a/x b/x\n+add"), true);
+  assert.equal(looksLikeDiff("--- a/x\n+++ b/x\n+add\n-rm"), true);
+  // bare +/- lines are NOT a diff — otherwise markdown/code floods the transcript as a full "diff"
+  assert.equal(looksLikeDiff("+added\n-removed"), false);
+  assert.equal(looksLikeDiff("- one\n- two\n- three\n- four"), false); // markdown bullet list
   assert.equal(looksLikeDiff("just a normal message"), false);
 });
 

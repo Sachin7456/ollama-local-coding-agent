@@ -5,9 +5,14 @@ import { type Theme, makeTheme } from "./theme.ts";
 
 /** Heuristic: does this look like a unified diff (a hunk header, or several +/- lines)? */
 export function looksLikeDiff(text: string): boolean {
-  if (/^@@.*@@/m.test(text)) return true;
-  const marks = (text.match(/^[+-]/gm) ?? []).length;
-  return marks >= 2;
+  // Require actual unified-diff STRUCTURE — a hunk header, a git banner, or a ---/+++ file-header pair. The old
+  // "2+ lines starting with +/-" heuristic misfired on ordinary markdown ("- bullet" lists) and code, so reading a
+  // long doc got mistaken for a diff and dumped in FULL into the transcript (flooding the chat). A real `git diff`
+  // / `diff -u` always carries one of these markers; a bullet list never does.
+  if (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m.test(text)) return true; // a real unified hunk header
+  if (/^diff --git /m.test(text)) return true; // git diff banner
+  if (/^--- .+\r?\n\+\+\+ /m.test(text)) return true; // ---/+++ file-header pair
+  return false;
 }
 
 export interface DiffLine {

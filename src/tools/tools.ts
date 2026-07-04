@@ -48,11 +48,20 @@ export class ReadState {
   }
 }
 
+/** A question the model wants to put to the user (info gathering only — see the ask_user tool). */
+export interface UserQuestionRequest {
+  question: string;
+  options?: { label: string; description?: string }[];
+  multiSelect?: boolean;
+}
+
 export interface ToolContext {
   /** Workspace root; relative tool paths resolve against this. */
   cwd: string;
   /** Optional read-tracking for the read-before-edit invariant (CLI supplies one). */
   readState?: ReadState;
+  /** Optional: ask the user a question interactively (the ask_user tool). Absent in headless/non-TTY runs. */
+  askUser?: (q: UserQuestionRequest) => Promise<string>;
 }
 
 /**
@@ -975,6 +984,104 @@ export const todoWriteTool: Tool = {
   },
 };
 
+// ----------------------------- present_plan -----------------------------
+
+/** Present a step-by-step plan for user review (plan mode's hand-off). Pure display — no side effects. */
+export const presentPlanTool: Tool = {
+  name: "present_plan",
+  description:
+    "Present your final PLAN for the user to approve — use this INSTEAD of a prose plan (especially in plan mode). " +
+    "Pass ordered steps; each item: { step, note } where note is ONE short line on what you will do to achieve it.",
+  readOnly: true,
+  parameters: {
+    type: "object",
+    properties: {
+      title: { type: "string", description: "One-line plan title, e.g. 'Merge Todo + Weather'." },
+      steps: {
+        type: "array",
+        description: "The ordered steps of the plan.",
+        items: {
+          type: "object",
+          properties: {
+            step: { type: "string", description: "Short imperative step, e.g. 'Create merged-app/index.html'." },
+            note: { type: "string", description: "One line: what you'll do to achieve this step." },
+          },
+          required: ["step"],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ["steps"],
+    additionalProperties: false,
+  },
+  async execute(args) {
+    const raw = Array.isArray(args.steps) ? args.steps : null;
+    if (!raw || raw.length === 0) return "Error: 'steps' must be a non-empty array of { step, note? }.";
+    const title = asString(args.title).trim();
+    const lines: string[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      const s = (raw[i] ?? {}) as Record<string, unknown>;
+      const step = asString(s.step).trim();
+      if (!step) return `Error: step #${i + 1} needs a non-empty 'step'.`;
+      const note = asString(s.note).trim();
+      lines.push(`${i + 1}. ${step}`);
+      if (note) lines.push(`   ${note}`); // indented note — the renderer dims these
+    }
+    return `PLAN${title ? ` — ${title}` : ""}\n${lines.join("\n")}`;
+  },
+};
+
+// ----------------------------- ask_user -----------------------------
+
+/** Ask the user a question to GATHER INFORMATION (never to delegate work). Single- or multi-choice + custom. */
+export const askUserTool: Tool = {
+  name: "ask_user",
+  description:
+    "Ask the USER a question to gather information you genuinely need before proceeding — e.g. which API/library to " +
+    "use, which approach to take first, or a preference that changes the plan. Offer 2-4 concrete options; the user " +
+    "can always type their own answer. STRICT: use this ONLY to collect a decision or preference, NEVER to make the " +
+    "user perform a task or do your work. If you can reasonably decide yourself, do NOT ask.",
+  readOnly: true, // gathering input has no workspace side effects → auto-allowed
+  parameters: {
+    type: "object",
+    properties: {
+      question: { type: "string", description: "The single, specific question to ask." },
+      options: {
+        type: "array",
+        description: "2-4 concrete answer choices (the user may still type a custom answer).",
+        items: {
+          type: "object",
+          properties: {
+            label: { type: "string", description: "Short choice label." },
+            description: { type: "string", description: "Optional one-line explanation of this choice." },
+          },
+          required: ["label"],
+          additionalProperties: false,
+        },
+      },
+      multiSelect: { type: "boolean", description: "true to let the user pick several options." },
+    },
+    required: ["question"],
+    additionalProperties: false,
+  },
+  async execute(args, ctx) {
+    const question = asString(args.question).trim();
+    if (!question) return "Error: 'question' must be a non-empty string.";
+    if (!ctx.askUser) {
+      return "No interactive user is available (headless run). Make a reasonable assumption, state it, and continue.";
+    }
+    const rawOpts = Array.isArray(args.options) ? args.options : [];
+    const options = rawOpts
+      .map((o) => {
+        const r = (o ?? {}) as Record<string, unknown>;
+        return { label: asString(r.label).trim(), description: asString(r.description).trim() || undefined };
+      })
+      .filter((o) => o.label);
+    const answer = await ctx.askUser({ question, options, multiSelect: Boolean(args.multiSelect) });
+    return answer.trim() ? `The user answered: ${answer.trim()}` : "The user dismissed the question without answering; proceed with your best judgment.";
+  },
+};
+
 /** A registry with the read-only built-ins only. */
 export function createDefaultRegistry(): ToolRegistry {
   return new ToolRegistry().register(readFileTool).register(grepTool).register(findFilesTool);
@@ -990,5 +1097,7 @@ export function createFullRegistry(): ToolRegistry {
     .register(editFileTool)
     .register(multiEditTool)
     .register(bashTool)
-    .register(todoWriteTool);
+    .register(todoWriteTool)
+    .register(presentPlanTool)
+    .register(askUserTool);
 }

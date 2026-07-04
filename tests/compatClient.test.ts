@@ -5,7 +5,14 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { CompatClient, parseCompatResponse, stripOrphanedToolCalls } from "../src/model/compatClient.ts";
+import { CompatClient, parseCompatResponse, stripOrphanedToolCalls, extractReasoning } from "../src/model/compatClient.ts";
+
+test("extractReasoning: reads reasoning_content / reasoning; empty for models that don't return one", () => {
+  assert.equal(extractReasoning({ choices: [{ message: { content: "hi", reasoning_content: "let me think…" } }] }), "let me think…");
+  assert.equal(extractReasoning({ choices: [{ message: { content: "hi", reasoning: "pondering" } }] }), "pondering");
+  assert.equal(extractReasoning({ choices: [{ message: { content: "hi" } }] }), ""); // non-reasoning model → no-op
+  assert.equal(extractReasoning({}), "");
+});
 import type { ChatMessage } from "../src/model/ollamaClient.ts";
 
 // Make these tests independent of any local .env / models.json: force the BUILTIN registry so resolveModel()

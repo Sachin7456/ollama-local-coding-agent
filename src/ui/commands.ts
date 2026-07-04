@@ -14,6 +14,8 @@ export interface CommandSpec {
 
 export const COMMANDS: CommandSpec[] = [
   { name: "help", aliases: ["?"], summary: "list all commands" },
+  { name: "keys", aliases: ["shortcuts"], summary: "show keyboard shortcuts + mouse gestures" },
+  { name: "diff", aliases: ["changes"], summary: "show the file changes made in this session" },
   { name: "model", usage: "[tag] [--persist]", summary: "switch model, or pick one interactively (no arg)" },
   { name: "models", summary: "list configured + on-machine models" },
   { name: "mode", usage: "[default|acceptEdits|plan|bypass]", summary: "show or switch the permission mode", options: ["default", "acceptEdits", "plan"] },

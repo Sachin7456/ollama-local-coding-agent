@@ -4,7 +4,7 @@
 //
 // MVP: non-streaming. chatStream() does ONE non-stream call and emits the whole text once — tools still work
 // because a non-stream response returns COMPLETE tool_calls (no delta assembly). Real token-level SSE + tool-call
-// delta assembly is a follow-up (design in research/23). The conversation history is provider-neutral
+// delta assembly is a follow-up. The conversation history is provider-neutral
 // (ChatMessage), so a /model switch between this and Ollama mid-session keeps progress.
 
 import { randomUUID } from "node:crypto";
@@ -82,6 +82,16 @@ function fromWireToolCall(tc: unknown): ToolCall | null {
   }
   const id = typeof o.id === "string" && o.id ? o.id : randomUUID();
   return { id, function: { name, arguments: args } };
+}
+
+/** Pull a reasoning model's separate reasoning text from a /v1 response (deepseek `reasoning_content`, or a plain
+ *  `reasoning` field). Empty string when the provider/model doesn't return one — so callers no-op automatically. */
+export function extractReasoning(json: unknown): string {
+  const j = (json ?? {}) as Record<string, unknown>;
+  const choice = (Array.isArray(j.choices) ? j.choices[0] : {}) as Record<string, unknown>;
+  const msg = (choice?.message ?? {}) as Record<string, unknown>;
+  const r = msg.reasoning_content ?? msg.reasoning;
+  return typeof r === "string" ? r : "";
 }
 
 /** Parse a /v1 non-streaming chat response into our typed ChatResult. Pure → unit-testable. */
@@ -178,6 +188,11 @@ export class CompatClient implements ModelClient {
   async chatStream(opts: ChatOptions, onDelta: (chunk: string) => void): Promise<ChatResult> {
     // MVP: one non-streaming call, emit the whole text once. (Real SSE token streaming = follow-up.)
     const result = await this.chat(opts);
+    // A reasoning model (e.g. deepseek-reasoner) returns its chain-of-thought in a SEPARATE field — re-wrap it as
+    // an inline `<think>…</think>` delta so the UI's think-filter hides it + counts it uniformly (auto-detected:
+    // absent field → nothing emitted, a plain no-op for non-reasoning providers).
+    const reasoning = extractReasoning(result.raw);
+    if (reasoning) onDelta(`<think>${reasoning}</think>`);
     if (result.text) onDelta(result.text);
     return result;
   }

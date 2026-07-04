@@ -169,6 +169,42 @@ export function setSessionTitle(id: string, title: string): void {
   fs.appendFileSync(file, JSON.stringify({ type: "title", ts: new Date().toISOString(), title }) + "\n");
 }
 
+/** Delete a session's transcript file (best-effort — a missing file is not an error). */
+export function deleteSession(id: string): void {
+  try {
+    fs.rmSync(sessionFile(id), { force: true });
+  } catch {
+    /* already gone / unwritable — nothing to do */
+  }
+}
+
+/**
+ * Remove sessions that have NO messages (an opened-but-never-used chat leaves a bare meta line on disk and clutters
+ * the resume list). Age-gated: only files whose mtime is older than `olderThanMs` are touched, so a concurrently
+ * running instance's freshly-created empty session is never deleted out from under it. `keepId` is always spared.
+ * Returns the number removed.
+ */
+export function pruneEmptySessions(now: number, olderThanMs = 60_000, keepId?: string): number {
+  const dir = sessionsDir();
+  let removed = 0;
+  for (const f of fs.readdirSync(dir)) {
+    if (!f.endsWith(".jsonl")) continue;
+    const id = f.replace(/\.jsonl$/, "");
+    if (id === keepId) continue;
+    const file = path.join(dir, f);
+    try {
+      if (now - fs.statSync(file).mtimeMs < olderThanMs) continue; // too fresh — could be a live instance
+      if (Session.load(id).messages.length === 0) {
+        fs.rmSync(file, { force: true });
+        removed++;
+      }
+    } catch {
+      /* unreadable → leave it alone */
+    }
+  }
+  return removed;
+}
+
 export function listSessions(filterByCwd?: string): SessionSummary[] {
   const dir = sessionsDir();
   const files = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl"));

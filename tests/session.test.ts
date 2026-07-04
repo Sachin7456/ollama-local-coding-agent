@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { Session, listSessions, validateAndRecoverCwd, setSessionTitle, sessionTitle } from "../src/state/session.ts";
+import { Session, listSessions, validateAndRecoverCwd, setSessionTitle, sessionTitle, deleteSession, pruneEmptySessions } from "../src/state/session.ts";
 import { OllamaClient } from "../src/model/ollamaClient.ts";
 import { runAgent } from "../src/agent/agent.ts";
 import { createDefaultRegistry } from "../src/tools/tools.ts";
@@ -95,6 +95,35 @@ test("listSessions reports saved sessions with a first-user snippet", () => {
 
 test("load throws for an unknown session", () => {
   assert.throws(() => Session.load("does-not-exist"), /Session not found/);
+});
+
+test("deleteSession removes the transcript file; a missing file is a no-op", () => {
+  const s = Session.create();
+  s.appendMessage({ role: "user", content: "hi" });
+  assert.ok(listSessions().some((x) => x.id === s.id));
+  deleteSession(s.id);
+  assert.ok(!listSessions().some((x) => x.id === s.id), "session gone after delete");
+  deleteSession(s.id); // second delete must not throw
+  deleteSession("never-existed");
+});
+
+test("pruneEmptySessions removes 0-message sessions, keeps used ones, is age-gated + spares keepId", () => {
+  const empty = Session.create(); // never used → bare meta line, 0 messages
+  const used = Session.create();
+  used.appendMessage({ role: "user", content: "real conversation" });
+  const freshEmpty = Session.create(); // also empty, but "just created"
+
+  // now far in the future → both empties are old enough; keepId spares freshEmpty
+  const removed = pruneEmptySessions(Date.now() + 10 * 60_000, 60_000, freshEmpty.id);
+  assert.ok(removed >= 1);
+  assert.ok(!listSessions().some((x) => x.id === empty.id), "old empty pruned");
+  assert.ok(listSessions().some((x) => x.id === used.id), "used session kept");
+  assert.ok(listSessions().some((x) => x.id === freshEmpty.id), "keepId spared");
+
+  // age gate: with 'now' at creation time, nothing is old enough to prune
+  const another = Session.create();
+  assert.equal(pruneEmptySessions(Date.now() - 10 * 60_000, 60_000), 0, "nothing older than the cutoff");
+  assert.ok(listSessions().some((x) => x.id === another.id), "fresh empty untouched by age gate");
 });
 
 test("A3: listSessions(cwd) returns only THIS project's sessions", () => {

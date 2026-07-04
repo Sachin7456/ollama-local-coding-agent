@@ -30,8 +30,17 @@ function group(n: number): string {
   return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
-/** One-line usage summary. `price` (optional) turns the token counts into a labeled USD estimate. */
-export function formatUsage(t: Tally, opts: { price?: Price } = {}): string {
-  const money = opts.price ? `~$${estimateCost(t, opts.price).toFixed(4)} (estimate)` : "$0.00 (local model — free)";
+/**
+ * One-line usage summary. `price` turns the token counts into a labeled USD estimate. Without a price, the money
+ * field depends on WHERE the model runs: a local (Ollama) model is genuinely free; a REMOTE provider does cost
+ * money, we just don't know its rate — so we say so instead of falsely claiming "free".
+ */
+export function formatUsage(t: Tally, opts: { price?: Price; local?: boolean } = {}): string {
+  const local = opts.local ?? true; // default local (backward-compatible) — callers pass the real value
+  const money = opts.price
+    ? `~$${estimateCost(t, opts.price).toFixed(4)} (estimate)`
+    : local
+      ? "$0.00 (local model — free)"
+      : "cost not tracked (remote model — check your provider's pricing)";
   return `${t.turns} turn(s) · ${group(t.input)} in / ${group(t.output)} out tokens · ${money}`;
 }

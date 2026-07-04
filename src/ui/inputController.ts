@@ -37,18 +37,28 @@ export interface InputOptions {
   statusLine?: string;
   history: string[]; // newest-first
   files: () => string[]; // lazy workspace file list for @ (caller caches)
-  onModeCycle?: () => string; // Shift+Tab → cycle permission mode; returns the fresh status line to show
+  // Shift+Tab → cycle permission mode; returns the fresh TOP rule — or both lines, so the bottom status (which
+  // also names the mode) updates in the same keystroke. A stale bottom line read as "the key does nothing".
+  onModeCycle?: () => string | { statusLine: string; footerLine?: string };
   mouse?: boolean; // opt-in (QWEN_HARNESS_MOUSE=1): left-click moves the caret
   footerLine?: string; // rendered BELOW the input/overlays (composer bottom rule + dim status hints)
   initialText?: string; // pre-filled buffer (e.g. a draft typed while the previous turn was still running)
   resetSeq?: string; // full-reset escape for stale-paint recovery (screenReset.fullResetSeq; default = viewport-only)
   replayTail?: () => string; // transcript tail to re-print after a full reset (so a resize doesn't blank the chat)
+  suggestContext?: string; // recent conversation text — ghost-text ranks history matches by relevance to it
+  suggestions?: string[]; // model-proposed next-step prompts — shown as ghost text on an EMPTY line (Tab cycles)
+  onControl?: (ctl: InputControl) => void; // hand the caller a live control (inject suggestions after they arrive)
   dragSelect?: boolean; // enable press+drag selection — ONLY when replayTail mirrors the whole screen (pinned mode),
   // otherwise the highlight would repaint rows with text that was never recorded (and copy the wrong thing)
   nowFn?: () => number; // injectable clock for double-click timing (tests); default Date.now
 }
 
 export type InputOutcome = { kind: "submit"; text: string } | { kind: "cancel" } | { kind: "eof" };
+
+/** A live handle onto an open composer — lets the caller push suggestions in AFTER the box is already showing. */
+export interface InputControl {
+  setSuggestions: (s: string[]) => void;
+}
 
 type Overlay =
   | { type: "none" }
@@ -66,12 +76,15 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
     let draft = "";
     let lastRows = 0;
     let statusLine = opts.statusLine; // mutable so Shift+Tab can refresh the mode badge live
+    let footerLine = opts.footerLine; // mutable for the same reason — the bottom status also names the mode
     let lastCursorRow = 0; // 0-based row (from region top) the cursor was LEFT on after the previous paint
     const pasteStore = new PasteStore(); // bracketed pastes collapse to placeholders, expand on submit
     let unsubResize: () => void = () => {}; // torn down in finish() (assigned below once screen/keys are wired)
     let unsubMouse: () => void = () => {};
     let stash = ""; // Ctrl+S swaps the buffer with this slot (park a half-typed prompt, restore it later)
     let lastEscAt = 0; // double-Esc (within 600ms) clears a non-empty line
+    let nextSteps = (opts.suggestions ?? []).filter((s) => s.trim()); // model's next-step suggestions (empty-line ghost)
+    let stepIdx = 0; // which next-step suggestion is currently offered as ghost text on an empty line (Tab cycles)
     // Drag-selection state (opt-in mouse): single press ARMS a drag, motion paints the highlight, release copies.
     // A DOUBLE-click is the caret-move gesture. Cleared by any keypress or the next click.
     let selAnchor: Cell | null = null; // press position while the button is held
@@ -92,13 +105,23 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
       const parts: string[] = [];
       if (statusLine) parts.push(statusLine);
       const inputLine = editor.renderInput(ed, opts.prompt);
-      // fish-style ghost text: dim history suggestion after the caret (only with no overlay + caret at end)
-      const ghost = overlay.type === "none" && ed.cursor === ed.text.length ? suggest(ed.text, opts.history).split("\n")[0] : "";
+      // Ghost text after the caret (no overlay, caret at end): on an EMPTY line offer the model's next-step
+      // suggestion (Tab cycles); once you've typed, fall back to relevance-ranked history completion.
+      const ghost =
+        overlay.type === "none" && ed.cursor === ed.text.length
+          ? ed.text === "" && nextSteps.length > 0
+            ? nextSteps[stepIdx % nextSteps.length]
+            : suggest(ed.text, opts.history, [], opts.suggestContext ?? "").split("\n")[0]
+          : "";
       parts.push(ghost ? inputLine + theme.dim(ghost) : inputLine);
+      // When the line is empty and there are several suggestions, hint that Tab cycles them.
+      if (ed.text === "" && nextSteps.length > 1 && overlay.type === "none") {
+        parts.push(theme.dim(`  ↹ Tab: next suggestion (${(stepIdx % nextSteps.length) + 1}/${nextSteps.length}) · → accept`));
+      }
       if (overlay.type === "palette" || overlay.type === "mention" || overlay.type === "argmenu") {
         parts.push(list.renderList(overlay.state, theme, 8, true)); // with a key-hint legend
       } else if (overlay.type === "search") parts.push(rsearch.renderSearch(overlay.state, opts.history, theme, true));
-      if (opts.footerLine) parts.push(opts.footerLine); // composer bottom rule + hints (caret math is bottom-relative)
+      if (footerLine) parts.push(footerLine); // composer bottom rule + hints (caret math is bottom-relative)
       if (flash) parts.push(flash); // one-shot hint (cleared on the next keypress)
       return parts.join("\n");
     };
@@ -255,7 +278,13 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
       // Shift+Tab (CBT \x1b[Z → {name:"tab",shift:true}) cycles the permission mode live, keeping the typed buffer.
       if (k.name === "tab" && k.shift) {
         if (opts.onModeCycle) {
-          statusLine = opts.onModeCycle();
+          const fresh = opts.onModeCycle();
+          if (typeof fresh === "string") {
+            statusLine = fresh;
+          } else {
+            statusLine = fresh.statusLine;
+            if (fresh.footerLine !== undefined) footerLine = fresh.footerLine; // bottom mode badge updates too
+          }
           paint();
         }
         return;
@@ -379,9 +408,21 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
         cleanSlate();
         return paint();
       }
+      // Empty line + model next-step suggestions: Tab CYCLES them, Right/End ACCEPTS the current one into the buffer.
+      if (ed.text === "" && nextSteps.length > 0 && overlay.type === "none") {
+        if (k.name === "tab" && !k.shift) {
+          stepIdx = (stepIdx + 1) % nextSteps.length; // cycle to the next suggestion
+          return paint();
+        }
+        if (k.name === "right" || k.name === "end") {
+          const pick = nextSteps[stepIdx % nextSteps.length];
+          ed = editor.replace(ed, pick, pick.length); // fill it in (editable, not auto-submitted)
+          return paint();
+        }
+      }
       // accept the ghost-text suggestion: Right/End/Tab at end of buffer (Tab = the muscle-memory fill key)
       if ((k.name === "right" || k.name === "end" || (k.name === "tab" && !k.shift)) && ed.cursor === ed.text.length) {
-        const g = suggest(ed.text, opts.history).split("\n")[0];
+        const g = suggest(ed.text, opts.history, [], opts.suggestContext ?? "").split("\n")[0];
         if (g) {
           ed = editor.replace(ed, ed.text + g, ed.text.length + g.length);
           return paint();
@@ -534,6 +575,17 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
         }
       });
     }
+    // Live control: suggestions are generated AFTER the composer is already on screen (so the box never waits on a
+    // model call). When they arrive, update the ghost text — but only if the line is still empty (don't yank text
+    // the user has begun typing) and the composer is still open.
+    opts.onControl?.({
+      setSuggestions: (s: string[]) => {
+        if (done) return;
+        nextSteps = s.filter((x) => x.trim());
+        stepIdx = 0;
+        if (ed.text === "" && overlay.type === "none") paint();
+      },
+    });
     keys.start();
     screen.hideCursor();
     paint();

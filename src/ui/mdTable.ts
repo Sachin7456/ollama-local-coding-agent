@@ -101,8 +101,9 @@ export function renderMdTable(
     }
     return out;
   };
-  const out: string[] = [line("┌", "┬", "┐"), ...renderRow(t.header, theme.bold), line("├", "┼", "┤")];
+  // Rounded outer corners (╭╮╰╯) to match the rest of the UI's boxes; square inner junctions.
+  const out: string[] = [line("╭", "┬", "╮"), ...renderRow(t.header, theme.bold), line("├", "┼", "┤")];
   for (const row of t.rows) out.push(...renderRow(row, (s) => s));
-  out.push(line("└", "┴", "┘"));
+  out.push(line("╰", "┴", "╯"));
   return out.join("\n");
 }

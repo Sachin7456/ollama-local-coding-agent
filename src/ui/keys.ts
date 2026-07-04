@@ -66,7 +66,7 @@ export class NodeKeySource implements KeySource {
 
   private readonly onKeypress = (str: string | undefined, key: KeypressKey | undefined): void => {
     const seq = key?.sequence ?? str ?? "";
-    debugLog(`K name=${key?.name ?? "?"} pasting=${this.pasting ? 1 : 0} mouse=${this.mouseOn ? 1 : 0}`, seq);
+    debugLog(`K name=${key?.name ?? "?"} shift=${key?.shift ? 1 : 0} ctrl=${key?.ctrl ? 1 : 0} pasting=${this.pasting ? 1 : 0} mouse=${this.mouseOn ? 1 : 0}`, seq);
     if (this.pasting) {
       this.feedPaste(seq);
       return;
@@ -120,13 +120,7 @@ export class NodeKeySource implements KeySource {
       this.feedPaste(seq.slice(start + PASTE_START.length));
       return;
     }
-    const k: Key = {
-      sequence: seq,
-      name: key?.name,
-      ctrl: Boolean(key?.ctrl),
-      meta: Boolean(key?.meta),
-      shift: Boolean(key?.shift),
-    };
+    const k = normalizeKey(seq, key);
     for (const h of [...this.handlers]) h(k);
   };
 
@@ -238,4 +232,29 @@ interface KeypressKey {
   ctrl?: boolean;
   meta?: boolean;
   shift?: boolean;
+}
+
+/**
+ * Normalize a readline keypress into our Key shape. Pure — exported for tests.
+ * Pinned here (not left to the parser): Back-Tab / Shift+Tab arrives as CSI Z (`ESC[Z`), and not every keypress
+ * parser labels it `tab+shift` — on some Windows stacks it came through unlabeled, which silently killed the
+ * Shift+Tab mode cycle while `/mode` kept working (field-caught). Match on the RAW sequence so the binding works
+ * on every platform that sends it at all.
+ */
+export function normalizeKey(seq: string, key: KeypressKey | undefined): Key {
+  const k: Key = {
+    sequence: seq,
+    name: key?.name,
+    ctrl: Boolean(key?.ctrl),
+    meta: Boolean(key?.meta),
+    shift: Boolean(key?.shift),
+  };
+  if (seq === "\x1b[Z" || seq === "\x1b[27;2;9~") {
+    // CBT (xterm Back-Tab) — and the modifyOtherKeys encoding of Shift+Tab some emulators use
+    k.name = "tab";
+    k.shift = true;
+    k.ctrl = false;
+    k.meta = false;
+  }
+  return k;
 }

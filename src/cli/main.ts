@@ -20,7 +20,7 @@ import { preflight, formatPreflight, checkMemoryHeadroom } from "../cli/prefligh
 import { interruptAction, shellGuidance, parseAskReply, parseTrustReply, runLines, isCommandLine } from "../cli/repl.ts";
 import { Semaphore } from "../orchestration/gate.ts";
 import { runOrchestrator } from "../orchestration/orchestrator.ts";
-import { Session, listSessions, validateAndRecoverCwd, setSessionTitle, sessionTitle, harnessDir } from "../state/session.ts";
+import { Session, listSessions, validateAndRecoverCwd, setSessionTitle, sessionTitle, harnessDir, deleteSession, pruneEmptySessions } from "../state/session.ts";
 import { runSelect } from "../ui/runSelect.ts";
 import { rememberTool, recallTool, buildMemoryBlock } from "../state/memory.ts";
 import { performStartupMigrations } from "../state/migration.ts";
@@ -39,12 +39,15 @@ import { resolveCommand, formatHelp, commandSummary, suggest } from "../ui/comma
 import { formatContextMeter } from "../ui/meter.ts";
 import { formatStatusLine, relativeTime } from "../ui/statusline.ts";
 import { labeledRule } from "../ui/box.ts";
+import { runQuestion } from "../ui/question.ts";
+import { generateFollowUps } from "../ui/followups.ts";
+import { ThinkFilter, reasoningTokens } from "../ui/streamThink.ts";
 import { formatPicker, parsePick, type PickerRow } from "../ui/picker.ts";
 import { emptyTally, addTurn, formatUsage } from "../ui/usage.ts";
 import { searchTranscript } from "../ui/transcriptSearch.ts";
 import { permissionPrompt } from "../ui/permissionPrompt.ts";
 import type { PermChoice } from "../ui/permissionDialog.ts";
-import { renderEvent, renderEventJson } from "../ui/render.ts";
+import { renderEvent, renderEventJson, colorizeTodoLines, toolCallLabel, compactToolLine, renderPlanBox, renderCompactionBox, parseChangeHeaders, renderTurnChanges } from "../ui/render.ts";
 import { listFiles } from "../ui/fileMentions.ts";
 import { runShell } from "../ui/shellMode.ts";
 import { readInput } from "../ui/inputController.ts";
@@ -54,16 +57,17 @@ import { runSpinner, formatSpinner, formatElapsed, ElapsedTimer, prefersReducedM
 import { LiveFooter } from "../ui/liveFooter.ts";
 import { fullResetSeq } from "../ui/screenReset.ts";
 import { ScrollTail } from "../ui/scrollTail.ts";
-import { renderDashboard } from "../ui/dashboard.ts";
+import { renderDashboard, renderSubagentPanel } from "../ui/dashboard.ts";
 import { cycleMode } from "../ui/modes.ts";
 import { bellEnabled, desktopNotifyEnabled, notifyCommand } from "../ui/notify.ts";
 import { terminalNotify } from "../ui/notifyChannel.ts";
 import { osc52Copy } from "../ui/clipboard.ts";
 import { setTitleSeq } from "../ui/title.ts";
 import { setBeforeWriteHook } from "../tools/tools.ts";
-import { snapshotBeforeWrite, rewindPoints, rewindTo } from "../state/checkpoints.ts";
+import { snapshotBeforeWrite, rewindPoints, rewindTo, sessionFileStates } from "../state/checkpoints.ts";
+import { computeLineDiff, formatFileDiff, renderFileDiff } from "../ui/diff.ts";
 import { looksLikeSecret, maskSecretPreview, maskSecrets } from "../ui/secretMask.ts";
-import { firstRunTips, isOnboarded, markOnboarded } from "../ui/onboarding.ts";
+import { firstRunTips, isOnboarded, markOnboarded, shortcutsHelp } from "../ui/onboarding.ts";
 import { imageProtocol, inlineImageSeq } from "../ui/image.ts";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -164,6 +168,9 @@ async function main(): Promise<void> {
   const cols = (): number => (stdout.columns && stdout.columns > 0 ? stdout.columns : 80);
   const quiet = (): boolean => prefs.verbosity === "quiet" || !stdout.isTTY;
   let lastContextPct = 0;
+  let lastCtxUsed = 0; // tokens used / window — kept so the footer can draw the fullness BAR once it crosses 75%
+  let lastCtxNum = 0;
+  const CTX_WARN = 0.75; // show the visual meter (footer + composer status) at/after this fullness — auto-trim line
   let sessionUsage = emptyTally(); // running token tally for /cost + the on-exit summary
   const uiScreen = new NodeScreen();
   const uiClock = { now: () => Date.now() };
@@ -188,6 +195,16 @@ async function main(): Promise<void> {
   // activeModel + workerModel are TAGS (registry keys), not names — routing/compaction/clientFor all key by tag,
   // and a compat tag (e.g. "gpt-oss-120b") can differ from its provider-prefixed wire name.
   let activeModel = resolveModelTag(args.model ?? prefs.defaultModel);
+  // Persist the chosen model as the default so the next launch starts on it (best-effort — never blocks). A one-off
+  // `--model X` on the command line does NOT persist (explicit override); only an in-session /model switch does.
+  const rememberDefaultModel = (tag: string): void => {
+    try {
+      prefs.defaultModel = tag;
+      savePrefs(prefs);
+    } catch {
+      /* prefs unwritable (disk/permissions) — the switch still applies for this session */
+    }
+  };
   // Worker model for multi-agent — REGISTRY-DRIVEN (works with any installed model, not hardcoded).
   const workerModel = resolveWorkerModelTag(args.worker);
 
@@ -259,6 +276,18 @@ async function main(): Promise<void> {
   } else {
     session = Session.create({ model: activeModel, cwd: ctx.cwd });
   }
+  // Sweep away stale EMPTY sessions from earlier runs (opened-but-never-used chats that left a bare meta line) —
+  // age-gated + sparing THIS session, so a concurrently running instance is never affected.
+  try {
+    pruneEmptySessions(Date.now(), 60_000, session.id);
+  } catch {
+    /* best-effort housekeeping */
+  }
+  // Drop the CURRENT session's file if it never held a conversation — called when switching away (/resume, /new)
+  // and on exit, so "open a chat → immediately /resume elsewhere" doesn't leave an empty default chat behind.
+  const discardCurrentIfEmpty = (): void => {
+    if (history.length === 0) deleteSession(session.id);
+  };
 
   // A1: one-time, fail-safe migration of any LEGACY global approvals/memory into this project's per-project store
   // (so upgrading users don't silently "lose" their saved state). Idempotent via a manifest.
@@ -339,6 +368,10 @@ async function main(): Promise<void> {
     }
   };
 
+  // Multi-agent: several workers can hit a permission gate at the SAME instant. Two dialogs sharing the one
+  // keySource/screen would overlap and fight over keystrokes (field-caught: 3 stacked "Allow edit_file?" prompts).
+  // Serialize them — each ask waits for the previous to finish, so the user answers one clean dialog at a time.
+  let askChain: Promise<unknown> = Promise.resolve();
   const onAsk = async (info: AskInfo): Promise<boolean> => {
     // Non-interactive (one-shot / piped stdin): we can't prompt — deny safely instead of crashing on
     // rl.question (ERR_USE_AFTER_CLOSE). Fail-safe: unprovable → deny, with guidance.
@@ -349,6 +382,18 @@ async function main(): Promise<void> {
       );
       return false;
     }
+    // Take our turn in the single-dialog queue (workers that arrive together are shown one after another).
+    const prior = askChain;
+    let releaseTurn: () => void = () => {};
+    askChain = new Promise<void>((r) => (releaseTurn = r));
+    await prior.catch(() => {});
+    try {
+      return await promptOne(info);
+    } finally {
+      releaseTurn();
+    }
+  };
+  const promptOne = async (info: AskInfo): Promise<boolean> => {
     // Awaiting-input notification: if the permission prompt sits unanswered for 6s, the user has stepped away —
     // notify immediately (the "agent needs your assistance" moment). Cleared the instant they answer.
     const askNotify = setTimeout(() => notifyUser(`Permission needed: ${info.toolName}`), 6_000);
@@ -395,7 +440,13 @@ async function main(): Promise<void> {
   // painted rows and push stale copies into scrollback, where no erase but ED3 can reach); scrollTail then replays
   // the recent transcript so the conversation re-flows cleanly at the new width instead of vanishing.
   const RESET = fullResetSeq();
-  const scrollTail = new ScrollTail();
+  // How many transcript lines survive a resize/Ctrl+B replay. A width-resize wipes the terminal's own scrollback
+  // (ED3 removes the rewrapped junk), so this ring IS the recoverable history — set it generously (was 400 → the
+  // old cut-off). Tune with QWEN_HARNESS_SCROLLBACK; truly unbounded history needs the fullscreen wave.
+  // The cap is a CEILING, not a preallocation — memory grows only with the transcript actually committed, so a large
+  // default is free until you truly produce that many lines (and the flood that used to fill it is fixed separately).
+  const scrollbackLines = Math.max(500, Number(process.env.QWEN_HARNESS_SCROLLBACK) || 1_500_000);
+  const scrollTail = new ScrollTail(scrollbackLines);
   // In pinned mode the ring must mirror EVERYTHING on screen — a resize replay or a selection-row restore that
   // misses lines would repaint the screen with the wrong text. Streamed turn output flows through the pinned
   // footer's commit hook; everything else (banner, /command output, errors, bookends) goes through console.log,
@@ -408,24 +459,66 @@ async function main(): Promise<void> {
     };
   }
   let lastAnswer = ""; // newest assistant answer — the /copy target
+  let lastReasoningTokens = 0; // reasoning tokens a reasoning model spent last turn (shown in the done-line)
+  // Files this conversation has touched (path → action) — surfaced in the compaction summary box. Action priority
+  // edited > written > read, so a later read never downgrades a real change.
+  const filesTouched = new Map<string, string>();
+  // Per-turn file changes (path → summed +added/-removed) — drives the "what changed this turn" summary. Reset each turn.
+  const turnChanges = new Map<string, { added: number; removed: number }>();
+  const noteTurnChange = (p: string, added: number, removed: number): void => {
+    const cur = turnChanges.get(p) ?? { added: 0, removed: 0 };
+    turnChanges.set(p, { added: cur.added + added, removed: cur.removed + removed });
+  };
+  const FILE_TOOLS = new Set(["read_file", "write_file", "edit_file", "multi_edit"]);
+  const noteFileTouched = (path: string, tool: string): void => {
+    const action = tool === "read_file" ? "read" : tool === "write_file" ? "written" : "edited";
+    const rank = (a: string): number => (a === "edited" ? 3 : a === "written" ? 2 : 1);
+    const cur = filesTouched.get(path);
+    if (!cur || rank(action) >= rank(cur)) filesTouched.set(path, action);
+  };
+  const filesTouchedList = (): { path: string; action: string }[] => [...filesTouched].map(([path, action]) => ({ path, action }));
+  let lastFollowUps: string[] = []; // model's "what next" suggestions from the last turn — shown as empty-line ghost
+  // A real turn just produced output → regenerate suggestions once (not after slash commands / cancel). Seeded true
+  // when we START on a resumed conversation, so the first composer offers next-step suggestions from that history.
+  let pendingFollowUps = history.length > 0;
+  let lastTurnCancelled = false; // set by the cancel handler → suppress follow-up generation for an aborted turn
+  let followUpGen = 0; // token so a slow suggestion call that resolves after a NEW composer opened is discarded
+  const suggestFollowUps = process.env.QWEN_HARNESS_NO_SUGGEST !== "1"; // opt-out of the extra per-turn suggestion call
   let askPending = false; // a permission prompt is open — waiting on the USER is not a stream stall
   // Message queue: the composer stays LIVE while a turn runs — Enter queues messages, and when the model frees up
-  // every queued message is combined into ONE follow-up request (the flow the leading CLIs use). Pinned mode only
+  // every queued message is combined into ONE follow-up request. Pinned mode only
   // (the pinned footer is what can repaint a live box under streaming output).
   const queueEnabled = richInput && pinned && Boolean(keySource);
   const queuedMsgs: string[] = [];
   let qLive = ""; // the live turn-time draft; survives turn end and prefills the next composer
   let turnActive = false; // the SESSION-LONG queue listener below only acts while a turn is actually running
   let repaintTurnFooter: (() => void) | null = null; // the running task's footer repaint (set per turn)
+  let stopTurnFooter: (() => void) | null = null; // freeze+clear the running task's footer immediately on cancel
+  let pendingPlan: string | null = null; // the latest plan a turn presented — the approval step shows it as a preview
   if (queueEnabled) keySource!.start(); // session-long raw-mode holder (dialogs/prompts nest inside via depth)
   let activeClearSpin: (() => void) | null = null; // running task's spinner-stopper, so the ask dialog owns the screen
+  // ask_user tool → interactive question. Same "own the screen" handshake as the permission prompt: pause the stall
+  // clock, stop the spinner, lift the footer, run the self-erasing question, then let the footer resume.
+  ctx.askUser = async (q): Promise<string> => {
+    if (!(richInput && keySource && screenImpl)) return ""; // non-TTY: the tool reports "no interactive user"
+    const notify = setTimeout(() => notifyUser("The agent has a question for you"), 6_000);
+    askPending = true;
+    activeClearSpin?.();
+    activeFooter?.clear();
+    try {
+      return await runQuestion({ keys: keySource, screen: screenImpl, theme }, q);
+    } finally {
+      clearTimeout(notify);
+      askPending = false;
+    }
+  };
   let lastCancelAt = 0; // when the last Ctrl+C cancel happened (guards the Windows double-SIGINT → instant-exit)
   let exiting = false;
   // Notify only on turns long enough that the user has likely stepped away — a fast interactive turn you're watching
   // shouldn't beep. A PURE time check: no stdin/raw-mode manipulation (a prior focus-report approach took over stdin
   // during the turn and could wedge the terminal — Ctrl+C/echo dead — so it was reverted for safety).
   // Tune with QWEN_HARNESS_NOTIFY_AFTER=<seconds> (0 = notify on every turn — handy for testing); default 6s
-  // (the interaction-threshold used by the leading agent CLIs). Empty/whitespace values count as UNSET (not 0).
+  // (a sensible default interaction threshold). Empty/whitespace values count as UNSET (not 0).
   const notifyAfterRaw = process.env.QWEN_HARNESS_NOTIFY_AFTER;
   const notifyAfterSec = notifyAfterRaw && notifyAfterRaw.trim() !== "" ? Number(notifyAfterRaw) : NaN;
   const NOTIFY_MIN_MS = Number.isFinite(notifyAfterSec) && notifyAfterSec >= 0 ? notifyAfterSec * 1000 : 6_000;
@@ -528,9 +621,11 @@ async function main(): Promise<void> {
       if ((k.ctrl && k.name === "c") || k.name === "escape") {
         if (activeAbort && !activeAbort.signal.aborted) {
           lastCancelAt = Date.now();
+          lastTurnCancelled = true; // suppress next-step suggestion generation for this aborted turn
           activeAbort.abort();
           if (activeFooter) activeFooter.commit("(request cancelled)");
           else console.log("\n(request cancelled)");
+          stopTurnFooter?.(); // freeze + erase the footer NOW so no "working…" frame lingers after the cancel
         }
         return;
       }
@@ -577,6 +672,11 @@ async function main(): Promise<void> {
     }
     if (exiting) return; // one-shot: a single Ctrl+C exits once
     exiting = true;
+    try {
+      discardCurrentIfEmpty(); // Ctrl+C out of an unused chat shouldn't leave an empty default behind either
+    } catch {
+      /* best-effort on the way out */
+    }
     if (stdout.isTTY) stdout.write(setTitleSeq(path.basename(ctx.cwd))); // same title handoff as the normal exit
     console.log("\n(bye)");
     rl?.close();
@@ -630,6 +730,8 @@ async function main(): Promise<void> {
         /* cosmetic — never block the task */
       }
     }
+    turnChanges.clear(); // fresh "what changed this turn" tally
+    const thinkFilter = new ThinkFilter(); // hides a reasoning model's streamed <think>…</think> from the transcript
     const taskId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`; // repeated identical asks stay distinct
     setBeforeWriteHook((abs) => snapshotBeforeWrite(ctx.cwd, session.id, taskId, taskLabel, abs));
     const priorMessages = history.length > 0 ? history : undefined;
@@ -638,7 +740,15 @@ async function main(): Promise<void> {
     const memBlock = buildMemoryBlock(ctx.cwd, text);
     const projectRules = workspaceTrusted ? loadProjectRules(ctx.cwd) : ""; // Help004: only load in-repo rules from a TRUSTED workspace
     const base = [SYSTEM_PROMPT, memBlock, projectRules].filter(Boolean).join("\n\n");
-    const sysPrompt = `${base}\n\n${shellGuidance(process.platform)}\n\n${CRITICAL_RULES}`; // critical rules LAST (recency for small models)
+    const planNudge =
+      permissions.mode === "plan"
+        ? "\n\nPLAN MODE: you may only inspect (read/search) — no writes or commands. If a real decision would change " +
+          "the plan (which API/library, which approach first, a user preference), call ask_user with 2-4 options to " +
+          "gather that ONE piece of info — never to make the user do work. When your plan is ready, call present_plan " +
+          "with the ordered steps (each step + a one-line note on HOW you'll do it) instead of writing prose, so the " +
+          "user can review and approve it."
+        : "";
+    const sysPrompt = `${base}\n\n${shellGuidance(process.platform)}${planNudge}\n\n${CRITICAL_RULES}`; // critical rules LAST (recency for small models)
     // Render the agent's event stream via ui/render.ts. Single-agent streams text live (raw); multi-agent is
     // non-streaming so its text gets markdown. Both track context% for the status line; quiet mode hides the meter.
     let stopSpin: (() => void) | null = null;
@@ -649,11 +759,19 @@ async function main(): Promise<void> {
       }
     };
     activeClearSpin = clearSpin; // the permission dialog stops the spinner through this
-    // Pinned mode (opt-in): keep a live footer (spinner + status) at the bottom while transcript output is COMMITTED
-    // above it (Ink-style redraw model — no scroll region). Single-agent + TTY only; the non-pinned path is unchanged.
-    const footer = pinned && !args.multi && stdout.isTTY && !args.json ? new LiveFooter(uiScreen, (t) => scrollTail.record(t)) : null;
+    // Pinned mode: keep a live footer (spinner + status) at the bottom while transcript output is COMMITTED above it
+    // (Ink-style redraw model — no scroll region). Now enabled in MULTI mode too, where it hosts the live subagent
+    // panel (each worker's task + token count, ✓ when done — vanishes when the turn ends).
+    const footer = pinned && stdout.isTTY && !args.json ? new LiveFooter(uiScreen, (t) => scrollTail.record(t)) : null;
     activeFooter = footer; // so the SIGINT handler routes its message through the footer instead of over it
+    // Live subagent panel (multi mode): worker#N → its task + running-token count + done flag. Fresh each turn.
+    const agentPanel = new Map<string, { task: string; tokens: number; done: boolean }>();
     let tokenBuf = "";
+    let liveTodos: string | null = null; // latest todo_write list — PINNED in the footer, ticks update in place
+    let livePlan: string | null = null; // latest present_plan — a footer hint while working (latest wins, no dupes)
+    pendingPlan = null; // reset the outer plan handed to the approval step
+    const liveActivity: { name: string; label: string }[] = []; // tools IN FLIGHT — shown live in the footer, then
+    // each is replaced by its committed result (calls never litter the transcript; ordering confusion gone)
     let spinTick = 0;
     let lastActivityAt = Date.now(); // stall clock starts at the REQUEST (a hang before the first token is the classic stall)
     let toolBusy = false; // a tool is executing — its silence is not a stream stall
@@ -669,9 +787,16 @@ async function main(): Promise<void> {
         cols(),
         theme,
       );
+    // A pinned context-fullness BAR — shown ONLY once usage crosses the auto-trim line (75%), so the user gets a
+    // visual heads-up (and can run /compact) without the meter spamming the transcript every event.
+    const ctxBar = (): string | null =>
+      lastCtxNum > 0 && lastContextPct >= CTX_WARN
+        ? "  " + formatContextMeter(lastCtxUsed, lastCtxNum, CTX_WARN, theme).line + theme.dim("  · /compact to free space")
+        : null;
     let turnPaintedCols = cols(); // width the footer was last painted at — mismatch means all row math is stale
+    let footerFrozen = false; // set on cancel: stop drawing the spinner so a "working…" frame can't stick around
     const drawFooterSpinner = (): void => {
-      if (askPending) return; // the permission dialog owns the screen — don't repaint the footer over it
+      if (askPending || footerFrozen) return; // dialog owns the screen, or the turn was cancelled — don't repaint
       if (footer && spinTimer) {
         // SELF-HEALING width check on every repaint (spinner ticks every 100ms, so even a missed/coalesced resize
         // event heals within a tick): full reset + transcript replay, then the footer paints fresh below it.
@@ -680,14 +805,31 @@ async function main(): Promise<void> {
           stdout.write(RESET + scrollTail.replay());
           footer.invalidate();
         }
-        const lines: string[] = [
+        const lines: string[] = [];
+        if (args.multi) {
+          // Live SUBAGENT panel — one row per worker with its task + running token count; ✓ when it finishes.
+          lines.push(...renderSubagentPanel([...agentPanel].map(([label, a]) => ({ label, ...a })), cols(), theme));
+        } else {
+          // Live task checklist, PINNED above the spinner — each todo_write repaints it here (✓ ticks in place)
+          // instead of spamming the transcript; the final state is committed once when the turn ends.
+          if (liveTodos) lines.push(...colorizeTodoLines(liveTodos, theme));
+          if (livePlan) lines.push(theme.accent("  📋 plan ready — review it at the prompt"));
+          // In-flight tools, shown live so you can SEE what's happening — each vanishes when its result commits.
+          for (const a of liveActivity) lines.push(theme.dim(`  ⋯ ${a.name}${a.label ? " " + a.label : ""}`));
+        }
+        lines.push(
           formatSpinner(
             spinTick,
-            { verb: "working", elapsedMs: spinTimer.elapsed(), idleSecs: idleSecs(), tokens: liveToks > 0 ? liveToks : undefined },
+            {
+              verb: thinkFilter.thinking ? "💭 thinking" : args.multi ? "orchestrating" : "working",
+              elapsedMs: spinTimer.elapsed(),
+              idleSecs: idleSecs(),
+              tokens: liveToks > 0 ? liveToks : undefined,
+            },
             theme,
             reducedMotion,
           ),
-        ];
+        );
         if (queueEnabled) {
           // The SAME framed composer as at the prompt — top rule (mode · title), live ❯ box, bottom rule — so the
           // box never "disappears" while the model works. Queued messages live in the transcript ("» queued:").
@@ -696,6 +838,8 @@ async function main(): Promise<void> {
           lines.push(theme.accent("❯ ") + qLive); // type your next ask while this one runs
           lines.push(labeledRule(cols(), theme));
         }
+        const bar = ctxBar();
+        if (bar) lines.push(bar); // pinned fullness warning above the status line, once past 75%
         lines.push(footerStatus());
         footer.set(lines);
       }
@@ -714,9 +858,14 @@ async function main(): Promise<void> {
       if (e.type === "assistant") toolBusy = e.toolCalls.length > 0;
       if (e.type === "tool_result" || e.type === "done") toolBusy = false;
       if (e.type === "tool_result") afterTools = true; // next streamed text opens with a blank line
+      if (e.type === "tool_result" && e.decision !== "deny") for (const c of parseChangeHeaders(e.content)) noteTurnChange(c.path, c.added, c.removed); // "what changed" tally
       if (!footer) clearSpin();
       if (e.type === "context") {
-        if (e.numCtx > 0) lastContextPct = e.usedTokens / e.numCtx;
+        if (e.numCtx > 0) {
+          lastContextPct = e.usedTokens / e.numCtx;
+          lastCtxUsed = e.usedTokens;
+          lastCtxNum = e.numCtx;
+        }
         sessionUsage = addTurn(sessionUsage, e.usedTokens, e.outTokens);
       }
       if (args.json) {
@@ -727,6 +876,61 @@ async function main(): Promise<void> {
       if (footer && tokenBuf) {
         footer.commit(tokenBuf); // flush any partial streamed line before this event
         tokenBuf = "";
+      }
+      // Pinned mode: the context-fullness meter lives in the FOOTER status line (ctx%), so don't also spam a
+      // "context ████ 67%" bar into the transcript on every event (pct was already updated above).
+      if (footer && e.type === "context") {
+        drawFooterSpinner();
+        return;
+      }
+      // Pinned mode: auto-compaction → a tidy summary box (files in the chat + stats), not a bare one-liner.
+      if (footer && e.type === "compaction") {
+        footer.commit("\n" + renderCompactionBox({ summarized: e.summarized, trimmedChars: e.truncatedChars, pct: lastContextPct }, filesTouchedList(), cols(), theme) + "\n");
+        drawFooterSpinner();
+        return;
+      }
+      // Pinned mode: a tool CALL is shown live in the footer ("⋯ read_file path"), not committed to the transcript
+      // — so the "call now, [allow] later" split that made parallel reads confusing simply doesn't happen.
+      if (footer && e.type === "assistant" && e.toolCalls.length > 0) {
+        for (const c of e.toolCalls) liveActivity.push({ name: c.function.name, label: toolCallLabel(c.function.arguments) });
+        drawFooterSpinner();
+        return;
+      }
+      // Pinned mode: a tool COMPLETED. Drop its in-flight "⋯" entry FIRST (every tool, so todo_write/present_plan
+      // can't stack), record any file it touched, then route: checklist/plan live in the footer, everything else
+      // commits ONE clean line (reads → `✓ read_file path`; write/edit → diff; grep/find/bash → output; deny → `✗`).
+      if (footer && e.type === "tool_result") {
+        const idx = liveActivity.findIndex((a) => a.name === e.tool);
+        const label = idx >= 0 ? liveActivity[idx].label : "";
+        if (idx >= 0) liveActivity.splice(idx, 1);
+        if (label && FILE_TOOLS.has(e.tool) && e.decision !== "deny" && !e.content.startsWith("Error")) noteFileTouched(label, e.tool);
+        const ok = !e.content.startsWith("Error");
+        if (e.tool === "todo_write" && ok) {
+          liveTodos = e.content; // pinned checklist — updated in place, never committed to the transcript
+          drawFooterSpinner();
+          return;
+        }
+        if (e.tool === "present_plan" && ok) {
+          livePlan = e.content; // captured (latest wins → no duplicate boxes); shown in the approval picker preview
+          pendingPlan = e.content;
+          drawFooterSpinner();
+          return;
+        }
+        const isDiff = e.content.startsWith("● ") || e.content.includes("\n● ");
+        let line: string;
+        if (e.decision === "deny" || !ok) {
+          line = compactToolLine(e.tool, "deny", label, e.content, theme);
+        } else if (e.tool === "read_file" && !isDiff) {
+          line = compactToolLine(e.tool, "allow", label, "", theme);
+        } else {
+          line = renderEvent(e, { theme, cols: cols(), streaming: true, markdown: false, threshold: compaction.threshold });
+        }
+        if (line) footer.commit(line + "\n");
+        drawFooterSpinner();
+        return;
+      }
+      if (e.type === "tool_result" && e.tool === "present_plan" && !e.content.startsWith("Error")) {
+        pendingPlan = e.content; // non-pinned path also feeds the approval preview (it still commits the box below)
       }
       const out = renderEvent(e, { theme, cols: cols(), streaming: true, markdown: false, threshold: compaction.threshold });
       if (!footer && e.type === "assistant") process.stdout.write("\n"); // close the live-streamed line (non-pinned)
@@ -740,18 +944,57 @@ async function main(): Promise<void> {
     const agentStats = new Map<string, { tokens: number; done: boolean }>(); // per-agent totals for the multi-agent dashboard
     const onEventScoped = (scope: string, e: AgentEvent): void => {
       lastActivityAt = Date.now(); // multi-agent events are activity too
-      clearSpin();
+      if (!footer) clearSpin();
+      const isWorker = scope.startsWith("worker#");
       if (e.type === "context") {
-        if (e.numCtx > 0) lastContextPct = e.usedTokens / e.numCtx;
-        sessionUsage = addTurn(sessionUsage, e.usedTokens, e.outTokens);
+        // Only the ORCHESTRATOR drives the fullness meter — otherwise workers' contexts would make ctx% flicker.
+        if (e.numCtx > 0 && !isWorker) {
+          lastContextPct = e.usedTokens / e.numCtx;
+          lastCtxUsed = e.usedTokens;
+          lastCtxNum = e.numCtx;
+        }
+        sessionUsage = addTurn(sessionUsage, e.usedTokens, e.outTokens); // every agent's tokens count toward the session
+        // last-wins (NOT summed): usedTokens is the cumulative context size for that agent, so the latest event is
+        // its running total — summing would over-count wildly across an agent's turns.
         agentStats.set(scope, { tokens: e.usedTokens + e.outTokens, done: agentStats.get(scope)?.done ?? false });
+        const a = agentPanel.get(scope);
+        if (a) a.tokens = e.usedTokens + e.outTokens; // live token count in the panel
       }
-      if (e.type === "done") agentStats.set(scope, { tokens: agentStats.get(scope)?.tokens ?? 0, done: true });
+      if (e.type === "done") {
+        agentStats.set(scope, { tokens: agentStats.get(scope)?.tokens ?? 0, done: true });
+        const a = agentPanel.get(scope);
+        if (a) a.done = true; // ✓ in the panel
+      }
+      // Seed the panel the moment the orchestrator delegates: capture each worker's task from the spawn_agents call.
+      if (scope === "orchestrator" && e.type === "assistant") {
+        for (const c of e.toolCalls) {
+          if (c.function.name !== "spawn_agents") continue;
+          const tasks = Array.isArray((c.function.arguments as Record<string, unknown>)?.tasks) ? ((c.function.arguments as Record<string, unknown>).tasks as unknown[]) : [];
+          tasks.forEach((t, i) => agentPanel.set(`worker#${i + 1}`, { task: String(t).replace(/\s+/g, " ").slice(0, 120), tokens: 0, done: false }));
+        }
+      }
       if (args.json) {
         console.log(JSON.stringify({ scope, ...e }));
         return;
       }
-      if (e.type === "context" && quiet()) return;
+      if (e.type === "context" && quiet()) {
+        if (footer) drawFooterSpinner();
+        return;
+      }
+      // Footer (pinned multi) mode: subagents live ENTIRELY in the panel — the user sees their task + token count,
+      // nothing else (their tool calls, diffs and chatter are the ORCHESTRATOR's concern, not the user's). Only the
+      // orchestrator's own output + final synthesis commit to the transcript, keeping the view clean.
+      if (footer) {
+        if (isWorker) {
+          drawFooterSpinner(); // panel-only — commit nothing for workers
+          return;
+        }
+        const out = renderEvent(e, { theme, cols: cols(), scope, markdown: true, threshold: compaction.threshold });
+        if (out) footer.commit(out + "\n");
+        drawFooterSpinner();
+        return;
+      }
+      // Plain (non-pinned) mode: unchanged — everything is console.log'd inline with its scope prefix.
       const out = renderEvent(e, { theme, cols: cols(), scope, markdown: true, threshold: compaction.threshold });
       if (out) console.log(out);
     };
@@ -762,7 +1005,16 @@ async function main(): Promise<void> {
     // turn and hand it this turn's footer repaint. Raw mode is held all session, so Ctrl+C during a turn arrives
     // at that listener as a key (no SIGINT) — that is the cancel path in queue mode.
     turnActive = true;
+    lastTurnCancelled = false; // fresh turn — a prior cancel must not suppress this turn's follow-ups
     repaintTurnFooter = drawFooterSpinner;
+    stopTurnFooter = () => {
+      footerFrozen = true; // gate drawFooterSpinner so the 100ms tick can't repaint a "working…" frame post-cancel
+      if (footerInterval) {
+        clearInterval(footerInterval);
+        footerInterval = null;
+      }
+      footer?.clear(); // erase whatever frame is currently on screen (the "(request cancelled)" line stays committed)
+    };
     // Release the mouse to the TERMINAL for the whole turn: native drag-selection + wheel scrolling work while
     // output streams (when you most want to copy things). The next composer re-enables tracking for click/drag
     // (cheap — the win32 VT-input flip is cached for the raw-mode session).
@@ -818,10 +1070,16 @@ async function main(): Promise<void> {
             userMessage: text,
             onAsk,
             stream: true,
-            onToken: (c) => {
+            onToken: (raw) => {
               lastActivityAt = Date.now(); // the stream is alive — reset the stall clock
               liveToks++; // ≈ one token per streamed chunk → live count in the footer spinner
               if (args.json) return; // json mode: the text arrives via the assistant event, not raw tokens
+              // Reasoning models stream `<think>…</think>` inline — hide it live (indicator only) so the raw
+              // chain-of-thought never lands in the transcript. `c` is the VISIBLE remainder.
+              const wasThinking = thinkFilter.thinking;
+              const c = thinkFilter.feed(raw);
+              if (thinkFilter.thinking !== wasThinking && footer) drawFooterSpinner(); // toggle the 💭 indicator
+              if (!c) return; // this chunk was all reasoning
               if (afterTools) {
                 afterTools = false; // blank line between the tool steps and the streamed answer
                 if (footer) tokenBuf += "\n";
@@ -842,6 +1100,14 @@ async function main(): Promise<void> {
             compaction,
             signal: ac.signal,
           });
+      // Flush any tail the reasoning filter was holding (a partial tag that turned out to be plain text), and record
+      // how much reasoning the model spent this turn so the done-line can note it.
+      const thinkTail = thinkFilter.flush();
+      if (thinkTail) {
+        if (footer) tokenBuf += thinkTail;
+        else process.stdout.write(thinkTail);
+      }
+      lastReasoningTokens = reasoningTokens(thinkFilter.reasoningChars);
       history = res.messages; // carry the conversation forward (and it's persisted)
       for (let i = history.length - 1; i >= 0; i--) {
         const msg = history[i];
@@ -853,21 +1119,32 @@ async function main(): Promise<void> {
       if (args.multi && agentStats.size > 0 && !args.json && !quiet()) {
         // end-of-run multi-agent dashboard: per-agent tokens + completed/total
         const agents = [...agentStats].map(([label, s]) => ({ label, tokens: s.tokens, done: s.done }));
-        console.log("\n" + renderDashboard(agents, theme));
+        const dash = "\n" + renderDashboard(agents, theme);
+        if (footer) footer.commit(dash); // route through the footer (a raw log over it desyncs the erase math)
+        else console.log(dash);
       }
-      if (res.stopReason !== "completed") console.log(`\n[stopped: ${res.stopReason}]`);
+      if (res.stopReason !== "completed") {
+        // route through the footer while it's still live (a raw console.log over it desyncs the erase math and
+        // strands the frame); once frozen/cleared on cancel, a plain log is correct.
+        if (footer && !footerFrozen) footer.commit(`\n[stopped: ${res.stopReason}]`);
+        else console.log(`\n[stopped: ${res.stopReason}]`);
+      }
     } finally {
+      stopTurnFooter = null;
       unsubTurnResize();
       turnActive = false; // qLive (half-typed text) survives and prefills the next composer
       repaintTurnFooter = null;
       lastTurnMs = Date.now() - turnStart; // for the notify-when-away heuristic
       clearSpin();
       if (footerInterval) clearInterval(footerInterval);
+      liveActivity.length = 0; // any tool still "in flight" at turn end (abort/error) leaves no ghost in the footer
       if (footer) {
         if (tokenBuf) {
           footer.commit(tokenBuf);
           tokenBuf = "";
         }
+        // the checklist lived ONLY in the footer and vanishes with it — the model's final summary already recaps
+        // what was done, so re-committing the list into the transcript is just clutter (user feedback).
         footer.clear(); // remove the footer; the plain composer takes over for the next prompt
       }
       activeFooter = null;
@@ -880,7 +1157,12 @@ async function main(): Promise<void> {
   if (args.task) {
     await runTask(args.task);
     console.log(`\n(session ${session.id} — resume: npm start -- --resume ${session.id})`);
+    // Release raw mode held by the session-long queue holder and force a clean exit — in rich mode stdin stays raw
+    // + resumed (NodeKeySource never pauses it), so returning from main() alone would HANG the process (field-caught
+    // after a --multi one-shot). Mirrors the interactive path's exit.
+    keySource?.stopAll();
     rl?.close();
+    if (richInput) process.exit(0);
     return;
   }
 
@@ -940,6 +1222,7 @@ async function main(): Promise<void> {
           return true;
         }
         case "new": {
+          discardCurrentIfEmpty(); // don't leave the just-abandoned empty chat behind
           session = Session.create({ model: activeModel, cwd: ctx.cwd });
           history = [];
           console.log(`started new session ${session.id}`);
@@ -952,7 +1235,7 @@ async function main(): Promise<void> {
           return true;
         }
         case "cost": {
-          console.log(theme.dim("session usage (local estimate): ") + formatUsage(sessionUsage));
+          console.log(theme.dim("session usage: ") + formatUsage(sessionUsage, { local: isOllamaTag(activeModel) }));
           return true;
         }
         case "search": {
@@ -996,7 +1279,8 @@ async function main(): Promise<void> {
             if (chosenTag === null) console.log("(no change)");
             else {
               activeModel = chosenTag;
-              console.log(theme.ok(`switched model -> ${activeModel}`));
+              rememberDefaultModel(chosenTag); // picking a model STICKS — next launch starts on it (like the big CLIs)
+              console.log(theme.ok(`switched model -> ${activeModel}`) + theme.dim("  (remembered as your default)"));
             }
             return true;
           }
@@ -1004,12 +1288,8 @@ async function main(): Promise<void> {
           const tag = parts[0];
           if (getModels()[tag]) {
             activeModel = tag;
-            console.log(theme.ok(`switched model -> ${tag}`));
-            if (parts.includes("--persist")) {
-              prefs.defaultModel = tag;
-              savePrefs(prefs);
-              console.log(theme.dim("  (saved as your default model)"));
-            }
+            rememberDefaultModel(tag); // any /model switch persists — the user shouldn't re-pick every session
+            console.log(theme.ok(`switched model -> ${tag}`) + theme.dim("  (remembered as your default)"));
           } else {
             console.log(`unknown model "${tag}". Known: ${Object.keys(getModels()).join(", ")}`);
           }
@@ -1049,6 +1329,28 @@ async function main(): Promise<void> {
           scrollTail.reset(); // a later resize replay must NOT resurrect cleared content
           return true;
         }
+        case "keys": {
+          console.log(shortcutsHelp(theme));
+          return true;
+        }
+        case "diff": {
+          const states = sessionFileStates(ctx.cwd, session.id).filter((s) => (s.before ?? "") !== (s.after ?? ""));
+          if (states.length === 0) {
+            console.log("(no file changes in this session yet)");
+            return true;
+          }
+          console.log(theme.dim(`changes in this session (${states.length} file${states.length === 1 ? "" : "s"}):`));
+          for (const s of states) {
+            const rel = path.relative(ctx.cwd, s.file) || s.file;
+            const tag = s.before === null ? "created" : s.after === null ? "deleted" : "edited";
+            const d = computeLineDiff(s.before ?? "", s.after ?? "");
+            // reuse the transcript's collapsed diff block (header + a few lines + "… +N")
+            const rendered = renderFileDiff(formatFileDiff(`${rel} (${tag})`, "diff", d), theme).split("\n");
+            const SHOW = 9;
+            console.log(rendered.length > SHOW + 1 ? [...rendered.slice(0, SHOW), theme.dim(`  … +${rendered.length - SHOW} lines`)].join("\n") : rendered.join("\n"));
+          }
+          return true;
+        }
         case "resume": {
           const rows = listSessions(ctx.cwd);
           if (rows.length === 0) {
@@ -1073,10 +1375,16 @@ async function main(): Promise<void> {
             console.log("(cancelled)");
             return true;
           }
+          if (chosenId === session.id) {
+            console.log("(already on this session)");
+            return true;
+          }
           try {
+            discardCurrentIfEmpty(); // switching away from an unused chat → don't leave it behind
             const opened = Session.open(chosenId);
             session = opened.session;
             history = opened.messages;
+            pendingFollowUps = history.length > 0; // offer next-step suggestions from the resumed conversation
             console.log(theme.ok(`resumed ${session.id} (${history.length} messages)`));
             const recap = lastAskRecap(history); // shared with the --resume CLI path; secrets masked inside
             if (recap) console.log(theme.dim(`  ${recap}`));
@@ -1105,12 +1413,31 @@ async function main(): Promise<void> {
             console.log("(nothing to compact yet)");
             return true;
           }
-          const r = await compactConversation({ client: clientFor(activeModel), model: activeModel, gate }, history, { keepRecent: 8 });
+          const numCtx = resolveModel(activeModel).numCtx;
+          const before = estimateMessagesTokens(history);
+          const stopCompactSpin = stdout.isTTY && !quiet() ? runSpinner(uiScreen, theme, "compacting", uiClock, reducedMotion) : null;
+          let r;
+          try {
+            r = await compactConversation({ client: clientFor(activeModel), model: activeModel, gate }, history, { keepRecent: 8 });
+          } finally {
+            stopCompactSpin?.();
+          }
           if (r.summarized > 0) {
             history = r.messages;
-            console.log(theme.ok(`compacted ${r.summarized} messages into a summary`));
+            const after = estimateMessagesTokens(history);
+            lastContextPct = numCtx > 0 ? after / numCtx : lastContextPct;
+            lastCtxUsed = after;
+            lastCtxNum = numCtx || lastCtxNum;
+            console.log(
+              renderCompactionBox(
+                { summarized: r.summarized, trimmedChars: Math.max(0, before - after) * 4, pct: lastContextPct },
+                filesTouchedList(),
+                cols(),
+                theme,
+              ),
+            );
           } else {
-            console.log("(already compact)");
+            console.log("(already compact — nothing old enough to summarize yet)");
           }
           return true;
         }
@@ -1266,31 +1593,52 @@ async function main(): Promise<void> {
     let input: string;
     try {
       // Status line above the prompt: model · mode · cwd · context% · session (width-aware, themed).
-      const statusParts = {
-        model: activeModel,
-        mode: permissions.mode,
-        cwd: ctx.cwd,
-        contextPct: lastContextPct,
-        sessionId: session.id,
-        tokensIn: sessionUsage.input,
-        tokensOut: sessionUsage.output,
-      };
-      const status = formatStatusLine(statusParts, cols(), theme);
+      // A function, not a snapshot — Shift+Tab re-renders it mid-composer with the FRESH mode.
+      const statusNow = (): string =>
+        formatStatusLine(
+          {
+            model: activeModel,
+            mode: permissions.mode,
+            cwd: ctx.cwd,
+            contextPct: lastContextPct,
+            sessionId: session.id,
+            tokensIn: sessionUsage.input,
+            tokensOut: sessionUsage.output,
+          },
+          cols(),
+          theme,
+        );
+      const status = statusNow();
+      // At the prompt too: surface the fullness bar above the status once we've crossed 75% (nudges /compact).
+      const ctxWarnLine =
+        lastCtxNum > 0 && lastContextPct >= CTX_WARN
+          ? formatContextMeter(lastCtxUsed, lastCtxNum, CTX_WARN, theme).line + theme.dim("  · /compact to free space") + "\n"
+          : "";
       if (richInput && keySource && screenImpl) {
         // Composer frame: top rule carries mode + session title, ❯ prompt, bottom rule, dim status hints beneath.
         const composerLabel = (): string =>
           `${permissions.mode}${session.meta.title ? " · " + maskSecrets(session.meta.title) : ""}`;
-        const outcome = await readInput(
+        // Next-step suggestions are generated in the BACKGROUND (the composer shows instantly, never waits on the
+        // model). Only after a REAL turn (pendingFollowUps); clear stale ones so the box doesn't flash old text.
+        const willGen = pendingFollowUps && suggestFollowUps;
+        pendingFollowUps = false;
+        if (willGen) lastFollowUps = [];
+        const myGen = ++followUpGen;
+        const ctlRef: { set: ((s: string[]) => void) | null } = { set: null };
+        const outcomeP = readInput(
           { keys: keySource, screen: screenImpl, theme },
           {
             prompt: theme.accent("❯ "),
             statusLine: labeledRule(cols(), theme, composerLabel()),
-            footerLine: labeledRule(cols(), theme) + "\n" + status,
+            footerLine: labeledRule(cols(), theme) + "\n" + ctxWarnLine + status,
             history: richHistory,
             files,
             onModeCycle: () => {
-              permissions.setMode(cycleMode(permissions.mode)); // Shift+Tab → the top rule shows the fresh mode
-              return labeledRule(cols(), theme, composerLabel());
+              permissions.setMode(cycleMode(permissions.mode)); // Shift+Tab → BOTH mode badges refresh in place
+              return {
+                statusLine: labeledRule(cols(), theme, composerLabel()),
+                footerLine: labeledRule(cols(), theme) + "\n" + statusNow(),
+              };
             },
             mouse: process.env.QWEN_HARNESS_MOUSE === "1", // opt-in: double-click moves the caret
             // In-app drag-selection is EXPERIMENTAL and default-off: an app can only repaint inverse-video (never
@@ -1304,8 +1652,29 @@ async function main(): Promise<void> {
             // default viewport-only clear applies (scrollback survives; nothing complete exists to replay).
             resetSeq: pinned ? RESET : undefined,
             replayTail: pinned ? () => scrollTail.replay() : undefined,
+            // Ghost text ranks history by relevance to THIS chat: feed it the recent conversation text so a match
+            // about what you're working on now beats a random old prompt from an unrelated session.
+            suggestContext: history
+              .slice(-8)
+              .map((m) => (typeof m.content === "string" ? m.content : ""))
+              .join(" ")
+              .slice(0, 2000),
+            suggestions: lastFollowUps, // model's "what next" prompts → empty-line ghost text (Tab cycles)
+            onControl: (ctl) => (ctlRef.set = ctl.setSuggestions), // push suggestions in once they arrive
           },
         );
+        // Fire the suggestion generation NOW (composer already visible); inject when it resolves, unless a newer
+        // composer has opened in the meantime (myGen check) or the user has started typing (guarded in setSuggestions).
+        if (willGen && permissions.mode !== "plan" && history.length > 0) {
+          void generateFollowUps({ chat: async (messages) => (await clientFor(activeModel).chat({ model: activeModel, messages, timeoutMs: 8_000 })).text }, history)
+            .then((s) => {
+              if (myGen !== followUpGen) return;
+              lastFollowUps = s;
+              ctlRef.set?.(s);
+            })
+            .catch(() => {});
+        }
+        const outcome = await outcomeP;
         qLive = ""; // consumed by the composer
         if (outcome.kind === "eof") break;
         if (outcome.kind === "cancel") {
@@ -1318,6 +1687,7 @@ async function main(): Promise<void> {
         cancelStreak = 0;
         input = outcome.text.trim();
         if (input) {
+          lastFollowUps = []; // this ask consumes the suggestions; the next turn regenerates them
           richHistory = [input, ...richHistory.filter((h) => h !== input)].slice(0, 1000);
           saveHistory(richHistory); // rich mode bypasses readline's own history event
           scrollTail.record(theme.accent("❯ ") + maskSecrets(input)); // `❯` echo for resize replays — tokens masked
@@ -1338,15 +1708,24 @@ async function main(): Promise<void> {
       const dIn = sessionUsage.input - beforeIn;
       const dOut = sessionUsage.output - beforeOut;
       if (dIn > 0 || dOut > 0) {
+        // "What changed this turn": a compact files + line-count recap right before the done-line.
+        if (turnChanges.size > 0) {
+          const changes = [...turnChanges].map(([p, c]) => ({ path: path.relative(ctx.cwd, p) || p, added: c.added, removed: c.removed }));
+          console.log("\n" + renderTurnChanges(changes, theme));
+        }
         console.log(""); // blank above AND below the done-line — the turn's closing bookend stands alone
-        console.log(theme.dim(`✻ done in ${formatElapsed(lastTurnMs)} · ↑${dIn} ↓${dOut} tokens`)); // this turn
+        const reasonNote = lastReasoningTokens > 0 ? ` · 💭 ${lastReasoningTokens} reasoning` : "";
+        console.log(theme.dim(`✻ done in ${formatElapsed(lastTurnMs)} · ↑${dIn} ↓${dOut} tokens${reasonNote}`)); // this turn
         console.log("");
         // Notify only after a longer turn (you've likely stepped away) — don't beep on quick turns you're watching.
         if (lastTurnMs >= NOTIFY_MIN_MS) notifyUser("Turn complete — awaiting your input");
+        // A REAL turn produced output → the coming composer should regenerate next-step suggestions ONCE (this is
+        // NOT set for slash commands, which don't produce tokens, nor after an Esc-cancelled turn).
+        if (!lastTurnCancelled && permissions.mode !== "plan") pendingFollowUps = true;
       }
-      // Plan mode: after the model proposes a plan (a turn that produced output), offer to APPROVE it → switch to an
-      // acting permission mode, or keep planning. Mirrors the plan → approve → act flow.
-      if (permissions.mode === "plan" && (dIn > 0 || dOut > 0)) {
+      // Plan mode: offer to APPROVE only when the model ACTUALLY presented a plan (present_plan → pendingPlan). A
+      // plain answer/summary in plan mode ("project is complete") is NOT a plan — no spurious "Approve this plan?".
+      if (permissions.mode === "plan" && pendingPlan) {
         const items = [
           { label: "Approve — auto-accept edits", value: "acceptEdits" },
           { label: "Approve — ask before each edit", value: "default" },
@@ -1354,18 +1733,28 @@ async function main(): Promise<void> {
         ];
         let choice: string | null = "plan";
         if (richInput && keySource && screenImpl) {
-          choice = await runSelect({ keys: keySource, screen: screenImpl, theme }, items, "Approve this plan?");
+          // Show the plan as a self-erasing PREVIEW above the choices — it was never committed to the transcript,
+          // so approving/declining makes it vanish (no duplicate boxes stacking, no leftover after approval).
+          const preview = renderPlanBox(pendingPlan, cols(), theme) + "\n";
+          choice = await runSelect({ keys: keySource, screen: screenImpl, theme }, items, "Approve this plan?", { preview, filterable: false });
         } else {
+          console.log("\n" + renderPlanBox(pendingPlan, cols(), theme) + "\n");
           console.log(theme.dim("Approve this plan?  1) auto-accept edits   2) ask before each edit   3) keep planning"));
           const pick = parsePick(await ask("choose (1-3, blank = keep planning): "), items.length);
           choice = pick === null ? "plan" : items[pick].value;
         }
         if (choice && choice !== "plan" && isPermissionMode(choice)) {
           permissions.setMode(choice);
-          console.log(theme.ok(`plan approved → ${choice} mode (send your go-ahead)`));
-        } else {
-          console.log(theme.dim("(still in plan mode — refine, then approve)"));
+          console.log(theme.ok(`plan approved → ${choice} mode — executing the plan…`));
+          // Approval IS the go-ahead: immediately send the model back to work (no "type go-ahead" round-trip).
+          // Safe recursion: the mode just left "plan", so the approval block can't re-enter. Ask for a checklist so
+          // the pinned live task list appears during execution (plan mode itself couldn't run todo_write).
+          return await runAndReport(
+            "The plan is approved. FIRST call todo_write with one item per plan step, then implement them one by " +
+              "one — updating todo_write (mark the current step in_progress, finished steps completed) as you go.",
+          );
         }
+        console.log(theme.dim("(still in plan mode — refine, then approve)"));
       }
       return alive;
     };
@@ -1381,7 +1770,8 @@ async function main(): Promise<void> {
     }
     if (!alive) break;
   }
-  if (sessionUsage.turns > 0) console.log(theme.dim("usage this session: " + formatUsage(sessionUsage)));
+  discardCurrentIfEmpty(); // exiting a chat you never actually used → don't leave an empty default behind
+  if (sessionUsage.turns > 0) console.log(theme.dim("usage this session: " + formatUsage(sessionUsage, { local: isOllamaTag(activeModel) })));
   if (stdout.isTTY && !args.json) stdout.write(setTitleSeq(path.basename(ctx.cwd))); // hand the tab title back (best-effort — no portable read-back)
   console.log(theme.dim("(bye)"));
   keySource?.stopAll(); // force-release raw mode past any session-long holder (queue mode)
