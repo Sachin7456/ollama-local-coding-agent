@@ -258,7 +258,7 @@ context window is.
 > **Nice touches (on by default in a terminal):** a live `/` command menu with **argument submenus** (`/mode`,
 > `/theme`); **@** file mentions; fish-style **ghost-text** suggestions from your history (press → or End to accept);
 > multi-line input; **paste** big blocks (they collapse to `[Pasted text #N]` and expand when you send);
-> **undo/redo** (Ctrl+Z / Ctrl+_); a **kill-ring** (Ctrl+K/U/W → Ctrl+Y) with word-wise editing (Ctrl+←/→, Alt+D);
+> **undo/redo** (Ctrl+Z / Ctrl+_); a **kill-ring** (Ctrl+K/U/W → Ctrl+Y) with word-wise editing (Ctrl+←/→, delete a whole word back with **Ctrl+Backspace** or Ctrl+W, Alt+D forward);
 > Ctrl+R history search; and a `!`-prefixed **shell** escape. Tool approvals are an **↑/↓ + Enter** menu (allow once /
 > always / deny), **Shift+Tab** cycles the permission mode, and a live **↑in ↓out** token counter shows per turn + in
 > the status line. See your token usage with **`/cost`** and search the conversation with **`/search <text>`**.

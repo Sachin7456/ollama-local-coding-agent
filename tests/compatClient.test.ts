@@ -5,7 +5,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { CompatClient, parseCompatResponse, stripOrphanedToolCalls, extractReasoning } from "../src/model/compatClient.ts";
+import { CompatClient, parseCompatResponse, stripOrphanedToolCalls, extractReasoning, parseSseLine, extractStreamDelta, ToolCallAssembler } from "../src/model/compatClient.ts";
 
 test("extractReasoning: reads reasoning_content / reasoning; empty for models that don't return one", () => {
   assert.equal(extractReasoning({ choices: [{ message: { content: "hi", reasoning_content: "let me think…" } }] }), "let me think…");
@@ -257,16 +257,31 @@ test("a 200 + provider error envelope -> clear hard error, NOT retried", async (
   }
 });
 
-test("chatStream emits the whole text once + returns tool calls (MVP non-stream)", async () => {
-  const srv = await mockServer(() => ({
-    json: { choices: [{ message: { content: "hello", tool_calls: [{ id: "c1", type: "function", function: { name: "grep", arguments: "{}" } }] } }] },
-  }));
+test("chatStream salvages a non-SSE JSON body WITHOUT a second request (provider ignored stream)", async () => {
+  let calls = 0;
+  const srv = await mockServer(() => {
+    calls++;
+    return { json: { choices: [{ message: { content: "hello", tool_calls: [{ id: "c1", type: "function", function: { name: "grep", arguments: "{}" } }] } }] } };
+  });
   try {
     const deltas: string[] = [];
     const r = await new CompatClient(srv.url, undefined, FAST).chatStream({ model: MODEL, messages: [{ role: "user", content: "x" }] }, (c) => deltas.push(c));
-    assert.deepEqual(deltas, ["hello"]);
+    assert.deepEqual(deltas, ["hello"]); // parsed from the buffered body
     assert.equal(r.toolCalls.length, 1);
     assert.equal(r.toolCalls[0].function.name, "grep");
+    assert.equal(calls, 1); // salvaged — NOT a second billed request
+  } finally {
+    await srv.close();
+  }
+});
+
+test("chatStream: a non-SSE ERROR-envelope body surfaces a clear provider error (not silently salvaged)", async () => {
+  const srv = await mockServer(() => ({ json: { error: { type: "x", message: "boom" } } }));
+  try {
+    await assert.rejects(
+      () => new CompatClient(srv.url, undefined, FAST).chatStream({ model: MODEL, messages: [{ role: "user", content: "x" }] }, () => {}),
+      /provider error.*boom/,
+    );
   } finally {
     await srv.close();
   }
@@ -277,6 +292,162 @@ test("listModels parses /v1/models data[].id", async () => {
   try {
     const models = await new CompatClient(srv.url, undefined, FAST).listModels();
     assert.deepEqual(models, ["llama-3.3-70b", "gpt-oss-120b"]);
+  } finally {
+    await srv.close();
+  }
+});
+
+// ── U2: real SSE streaming ─────────────────────────────────────────────────────────────────────────────────────
+
+/** Build a /v1 SSE body from chunk objects (each a streamed `choices[].delta` chunk), terminated by [DONE]. */
+function sse(...chunks: unknown[]): string {
+  return chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n";
+}
+
+test("parseSseLine: data chunk / [DONE] / ignore blank·comment·unparseable", () => {
+  assert.deepEqual(parseSseLine('data: {"a":1}'), { kind: "chunk", json: { a: 1 } });
+  assert.equal(parseSseLine("data: [DONE]").kind, "done");
+  assert.equal(parseSseLine("").kind, "ignore");
+  assert.equal(parseSseLine(": keep-alive comment").kind, "ignore");
+  assert.equal(parseSseLine("event: message").kind, "ignore");
+  assert.equal(parseSseLine("data: {partial").kind, "ignore"); // partial/garbage payload
+});
+
+test("extractStreamDelta: reasoning / content / tool_calls / usage", () => {
+  const d = extractStreamDelta({
+    choices: [{ delta: { reasoning_content: "r", content: "c", tool_calls: [{ index: 0, id: "i", function: { name: "n", arguments: "a" } }] } }],
+    usage: { prompt_tokens: 2, completion_tokens: 3 },
+  });
+  assert.equal(d.reasoning, "r");
+  assert.equal(d.content, "c");
+  assert.deepEqual(d.toolCalls, [{ index: 0, id: "i", name: "n", args: "a" }]);
+  assert.deepEqual(d.usage, { promptTokens: 2, evalTokens: 3 });
+  assert.equal(extractStreamDelta({ choices: [{ delta: { reasoning: "x" } }] }).reasoning, "x"); // plain `reasoning` variant
+  assert.equal(extractStreamDelta({ choices: [{ delta: {} }] }).content, "");
+});
+
+test("ToolCallAssembler: merges split arguments by index into a complete call", () => {
+  const asm = new ToolCallAssembler();
+  asm.add([{ index: 0, id: "c1", name: "grep", args: '{"pat' }]);
+  asm.add([{ index: 0, args: 'tern":"x"}' }]);
+  const calls = asm.finalize();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].id, "c1");
+  assert.equal(calls[0].function.name, "grep");
+  assert.deepEqual(calls[0].function.arguments, { pattern: "x" });
+});
+
+test("chatStream: streams reasoning_content (as <think>) then content; assembles the answer + usage", async () => {
+  const body = sse(
+    { choices: [{ delta: { reasoning_content: "let me " } }] },
+    { choices: [{ delta: { reasoning_content: "think" } }] },
+    { choices: [{ delta: { content: "the " } }] },
+    { choices: [{ delta: { content: "answer" } }] },
+    { choices: [{ delta: {} }], usage: { prompt_tokens: 3, completion_tokens: 4 } },
+  );
+  const srv = await mockServer(() => ({ text: body }));
+  try {
+    const deltas: string[] = [];
+    const r = await new CompatClient(srv.url, undefined, FAST).chatStream({ model: MODEL, messages: [{ role: "user", content: "hi" }] }, (c) => deltas.push(c));
+    const joined = deltas.join("");
+    assert.ok(joined.startsWith("<think>let me think</think>"), `reasoning is wrapped + streamed first: ${joined}`);
+    assert.ok(joined.endsWith("the answer"), "content streams after the reasoning closes");
+    assert.equal(r.text, "the answer"); // reasoning is NOT part of the answer text
+    assert.equal(r.usage.totalTokens, 7);
+    assert.equal(srv.lastBody().stream, true); // it really asked for a stream
+  } finally {
+    await srv.close();
+  }
+});
+
+test("chatStream: assembles streamed tool_call deltas (id + name + split arguments)", async () => {
+  const body = sse(
+    { choices: [{ delta: { tool_calls: [{ index: 0, id: "call_1", function: { name: "read_file", arguments: "" } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '{"pa' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 'th":"x.txt"}' } }] } }] },
+  );
+  const srv = await mockServer(() => ({ text: body }));
+  try {
+    const r = await new CompatClient(srv.url, undefined, FAST).chatStream({ model: MODEL, messages: [{ role: "user", content: "read x" }] }, () => {});
+    assert.equal(r.toolCalls.length, 1);
+    assert.equal(r.toolCalls[0].id, "call_1");
+    assert.equal(r.toolCalls[0].function.name, "read_file");
+    assert.deepEqual(r.toolCalls[0].function.arguments, { path: "x.txt" });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("chatStream: flushes a trailing SSE event with no newline and no [DONE] (last usage not dropped)", async () => {
+  // final `usage` event has NO trailing newline and there is NO [DONE] — the trailing-line flush must still parse it
+  const body =
+    "data: " + JSON.stringify({ choices: [{ delta: { content: "Hi" } }] }) + "\n\n" + "data: " + JSON.stringify({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5 } });
+  const srv = await mockServer(() => ({ text: body }));
+  try {
+    const r = await new CompatClient(srv.url, undefined, FAST).chatStream({ model: MODEL, messages: [{ role: "user", content: "x" }] }, () => {});
+    assert.equal(r.text, "Hi");
+    assert.equal(r.usage.totalTokens, 15); // the trailing (newline-less) usage event was flushed, not dropped
+  } finally {
+    await srv.close();
+  }
+});
+
+test("chatStream: a reasoning-only stream still closes </think> (no following content chunk)", async () => {
+  const srv = await mockServer(() => ({ text: sse({ choices: [{ delta: { reasoning_content: "thinking hard" } }] }) }));
+  try {
+    const deltas: string[] = [];
+    const r = await new CompatClient(srv.url, undefined, FAST).chatStream({ model: MODEL, messages: [{ role: "user", content: "x" }] }, (c) => deltas.push(c));
+    assert.equal(deltas.join(""), "<think>thinking hard</think>"); // closed on end even with no content
+    assert.equal(r.text, "");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("chatStream: the non-streaming fallback also emits reasoning_content as <think>", async () => {
+  const srv = await mockServer(() => ({ json: { choices: [{ message: { content: "answer", reasoning_content: "pondered" } }] } }));
+  try {
+    const deltas: string[] = [];
+    const r = await new CompatClient(srv.url, undefined, FAST).chatStream({ model: MODEL, messages: [{ role: "user", content: "x" }] }, (c) => deltas.push(c));
+    assert.deepEqual(deltas, ["<think>pondered</think>", "answer"]);
+    assert.equal(r.text, "answer");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("ToolCallAssembler: sorts multiple indices; a second call's args don't corrupt the first", () => {
+  const asm = new ToolCallAssembler();
+  asm.add([
+    { index: 1, id: "b", name: "write_file", args: '{"path":' },
+    { index: 0, id: "a", name: "read_file", args: '{"path":"x"}' },
+  ]);
+  asm.add([{ index: 1, args: '"y"}' }]);
+  const calls = asm.finalize();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].function.name, "read_file"); // index 0 comes first (sorted)
+  assert.deepEqual(calls[0].function.arguments, { path: "x" });
+  assert.equal(calls[1].function.name, "write_file");
+  assert.deepEqual(calls[1].function.arguments, { path: "y" });
+});
+
+test("ToolCallAssembler: a delta with NO index continues the current call (non-conformant providers)", () => {
+  const asm = new ToolCallAssembler();
+  asm.add([{ index: 0, id: "a", name: "read_file", args: '{"pa' }]);
+  asm.add([{ args: 'th":"x.txt"}' }]); // no index → continues index 0, NOT routed to a phantom call
+  const calls = asm.finalize();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].function.arguments, { path: "x.txt" });
+});
+
+test("chatStream: a pre-aborted signal propagates (does NOT fall back to a 2nd request)", async () => {
+  const srv = await mockServer(() => ({ text: sse({ choices: [{ delta: { content: "no" } }] }) }));
+  try {
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(() =>
+      new CompatClient(srv.url, undefined, FAST).chatStream({ model: MODEL, messages: [{ role: "user", content: "x" }], signal: ac.signal }, () => {}),
+    );
   } finally {
     await srv.close();
   }

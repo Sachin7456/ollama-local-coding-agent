@@ -48,6 +48,7 @@ import { searchTranscript } from "../ui/transcriptSearch.ts";
 import { permissionPrompt } from "../ui/permissionPrompt.ts";
 import type { PermChoice } from "../ui/permissionDialog.ts";
 import { renderEvent, renderEventJson, colorizeTodoLines, toolCallLabel, compactToolLine, renderPlanBox, renderCompactionBox, parseChangeHeaders, renderTurnChanges } from "../ui/render.ts";
+import { summarizeToolRun, foldsIntoSummary } from "../ui/toolSummary.ts";
 import { listFiles } from "../ui/fileMentions.ts";
 import { runShell } from "../ui/shellMode.ts";
 import { readInput } from "../ui/inputController.ts";
@@ -772,6 +773,20 @@ async function main(): Promise<void> {
     pendingPlan = null; // reset the outer plan handed to the approval step
     const liveActivity: { name: string; label: string }[] = []; // tools IN FLIGHT — shown live in the footer, then
     // each is replaced by its committed result (calls never litter the transcript; ordering confusion gone)
+    // U1: consecutive "silent" tools (a read, a memory recall/write) accumulate here and commit as ONE compact line —
+    // "read 3 files · recalled 1 memory · wrote 2 memories" — flushed when the answer or a detail-carrying line starts.
+    const pendingToolRun: { tool: string }[] = [];
+    const flushToolRun = (): void => {
+      if (pendingToolRun.length === 0) return;
+      const summary = summarizeToolRun(pendingToolRun);
+      pendingToolRun.length = 0;
+      if (!summary) return;
+      const line = theme.ok("  ✓ ") + theme.dim(summary);
+      // On a cancel the footer is cleared + frozen — committing through it desyncs the erase math (garble). Route to
+      // console.log then, exactly like the stopped-line guard.
+      if (footer && !footerFrozen) footer.commit(line + "\n");
+      else console.log(line);
+    };
     let spinTick = 0;
     let lastActivityAt = Date.now(); // stall clock starts at the REQUEST (a hang before the first token is the classic stall)
     let toolBusy = false; // a tool is executing — its silence is not a stream stall
@@ -885,6 +900,7 @@ async function main(): Promise<void> {
       }
       // Pinned mode: auto-compaction → a tidy summary box (files in the chat + stats), not a bare one-liner.
       if (footer && e.type === "compaction") {
+        flushToolRun(); // reads that accrued before compaction commit ABOVE the box, not after it
         footer.commit("\n" + renderCompactionBox({ summarized: e.summarized, trimmedChars: e.truncatedChars, pct: lastContextPct }, filesTouchedList(), cols(), theme) + "\n");
         drawFooterSpinner();
         return;
@@ -917,11 +933,18 @@ async function main(): Promise<void> {
           return;
         }
         const isDiff = e.content.startsWith("● ") || e.content.includes("\n● ");
+        // U1: fold a plain SILENT SUCCESS (a read, a stored memory, a matched recall) into the run summary instead of
+        // a per-tool line. Errors, denials, secret-guard REFUSALS, no-op recalls, and detail-carrying results (diffs,
+        // grep/bash output) still commit their own visible line (see foldsIntoSummary).
+        if (e.decision !== "deny" && !isDiff && foldsIntoSummary(e.tool, e.content)) {
+          pendingToolRun.push({ tool: e.tool });
+          drawFooterSpinner();
+          return;
+        }
+        flushToolRun(); // a detail-carrying line follows — emit the pending summary above it first
         let line: string;
         if (e.decision === "deny" || !ok) {
           line = compactToolLine(e.tool, "deny", label, e.content, theme);
-        } else if (e.tool === "read_file" && !isDiff) {
-          line = compactToolLine(e.tool, "allow", label, "", theme);
         } else {
           line = renderEvent(e, { theme, cols: cols(), streaming: true, markdown: false, threshold: compaction.threshold });
         }
@@ -929,6 +952,13 @@ async function main(): Promise<void> {
         drawFooterSpinner();
         return;
       }
+      // U1 (non-pinned path): fold a plain silent success; refusals / no-ops / errors keep their own visible line.
+      if (!footer && e.type === "tool_result" && e.decision !== "deny"
+        && !(e.content.startsWith("● ") || e.content.includes("\n● ")) && foldsIntoSummary(e.tool, e.content)) {
+        pendingToolRun.push({ tool: e.tool });
+        return;
+      }
+      flushToolRun(); // emit any pending "read N files · …" summary before this event's own committed line
       if (e.type === "tool_result" && e.tool === "present_plan" && !e.content.startsWith("Error")) {
         pendingPlan = e.content; // non-pinned path also feeds the approval preview (it still commits the box below)
       }
@@ -1082,6 +1112,7 @@ async function main(): Promise<void> {
               if (!c) return; // this chunk was all reasoning
               if (afterTools) {
                 afterTools = false; // blank line between the tool steps and the streamed answer
+                flushToolRun(); // commit the "read N files · …" summary above the streamed answer
                 if (footer) tokenBuf += "\n";
                 else process.stdout.write("\n");
               }
@@ -1107,6 +1138,7 @@ async function main(): Promise<void> {
         if (footer) tokenBuf += thinkTail;
         else process.stdout.write(thinkTail);
       }
+      flushToolRun(); // turn ended with tools but no streamed answer (rare) → emit the pending summary now
       lastReasoningTokens = reasoningTokens(thinkFilter.reasoningChars);
       history = res.messages; // carry the conversation forward (and it's persisted)
       for (let i = history.length - 1; i >= 0; i--) {

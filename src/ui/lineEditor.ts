@@ -139,7 +139,10 @@ export function applyKey(s: EditorState, k: Key): EditorResult {
     if (!killed) return { state: { ...s, lastOp: "kill" } };
     return { state: { ...s, ...withUndo(s, "kill"), text: s.text.slice(s.cursor), cursor: 0, kill: withKill(s, killed, "back"), lastOp: "kill", yankAt: -1 } };
   }
-  if ((k.ctrl && name === "w") || (k.meta && name === "backspace")) {
+  // Delete the previous WORD: Ctrl+W, Alt+Backspace, AND Ctrl+Backspace. Ctrl+Backspace is terminal-dependent — some
+  // parse it as ctrl+backspace, most terminals (incl. Windows Terminal, where plain Backspace is 0x7f) send the raw
+  // byte 0x08 — so we match both. (0x08 as plain Backspace is a legacy setup; modern default is 0x7f.)
+  if ((k.ctrl && name === "w") || (k.meta && name === "backspace") || (k.ctrl && name === "backspace") || k.sequence === "\x08") {
     const ws = wordStart(s.text, s.cursor);
     if (ws === s.cursor) return { state: { ...s, lastOp: "kill" } };
     const killed = s.text.slice(ws, s.cursor);

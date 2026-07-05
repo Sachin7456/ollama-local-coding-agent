@@ -57,6 +57,15 @@ test("word kill: Ctrl+W back, Alt+D forward", () => {
   assert.equal(d.text, " bar");
 });
 
+test("word kill: Ctrl+Backspace deletes the previous word (ctrl+backspace name OR raw 0x08 byte)", () => {
+  // parsed as ctrl+backspace
+  assert.equal(applyKey(mk("foo bar", 7), key({ name: "backspace", ctrl: true })).state.text, "foo ");
+  // Windows-Terminal-style raw byte 0x08 (plain Backspace there is 0x7f, so this is unambiguous)
+  assert.equal(applyKey(mk("hello world", 11), key({ name: "backspace", sequence: "\x08" })).state.text, "hello ");
+  // plain Backspace (0x7f) still deletes ONE char, not a word
+  assert.equal(applyKey(mk("foo bar", 7), key({ name: "backspace", sequence: "\x7f" })).state.text, "foo ba");
+});
+
 test("replace() preserves undoability; renderInput prefixes prompt + continuation", () => {
   const r = replace(mk("old", 3), "new text", 8);
   assert.equal(r.text, "new text");
