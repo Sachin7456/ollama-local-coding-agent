@@ -409,8 +409,11 @@ async function main(): Promise<void> {
       } else {
         // Plain path: for a destructive command show the effect + drop "a = always" (it is never remembered).
         if (info.effect) console.log(theme.error(`  ⚠ ${info.effect.headline}`) + theme.dim(`  — ${info.effect.result}`));
+        // Show the command about to run on its own line (fall back to the args for non-shell tools) — not a JSON dump.
+        const cmdPreview = typeof info.args.command === "string" ? info.args.command : JSON.stringify(info.args);
+        console.log(theme.bold("$ ") + cmdPreview);
         const opts = info.confirmEveryTime ? "y = once · N = no" : "y = once · a = always · N = no";
-        const reply = parseAskReply(await ask(`\n⚠️  Allow ${info.toolName}(${JSON.stringify(info.args)})?  [${info.reason}]  (${opts}) `));
+        const reply = parseAskReply(await ask(`⚠️  Allow ${info.toolName}?  [${info.reason}]  (${opts}) `));
         choice = reply === "no" ? "deny" : reply === "always" && !info.confirmEveryTime ? "always" : "allow";
       }
     } finally {

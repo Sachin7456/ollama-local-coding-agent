@@ -436,7 +436,7 @@ test("permission dialog: Enter=allow, a=always, n/Esc=deny, Down+Enter=always", 
 test("permission dialog renders the preview + choices", async () => {
   const { p, screen } = runPerm((k) => k.emit({ name: "n" }), { toolName: "bash", preview: "rm -rf tmp" });
   await p;
-  assert.match(screen.out, /rm -rf tmp/);
+  assert.match(screen.out, /\$ rm -rf tmp/); // the command is shown on its own line, marked with a prompt sigil
   assert.match(screen.out, /Always allow bash/);
 });
 

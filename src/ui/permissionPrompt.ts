@@ -33,7 +33,8 @@ export function permissionPrompt(deps: PermPromptDeps, info: PermPromptInfo): Pr
       const parts: string[] = [];
       const head = info.effect ? theme.error(`Allow ${info.toolName}?  ⚠ destructive`) : theme.warn(`Allow ${info.toolName}?`);
       parts.push(head + (info.reason && !info.effect ? theme.dim(`  (${info.reason})`) : ""));
-      if (info.preview) parts.push(theme.dim(info.preview));
+      // The command that will run must be clearly visible BEFORE you approve — bright, not dim, on its own line.
+      if (info.preview) parts.push(theme.bold("$ ") + info.preview);
       if (info.effect) parts.push(renderEffectBox(info.effect, screen.columns(), theme));
       parts.push(list.renderList(state, theme));
       parts.push(theme.dim(info.effect ? "↑/↓ move · Enter select · y allow once · n/Esc deny · (always-allow disabled for destructive commands)" : "↑/↓ move · Enter select · y allow · a always · n/Esc deny"));
