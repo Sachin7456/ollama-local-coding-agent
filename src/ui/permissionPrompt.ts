@@ -6,6 +6,8 @@ import type { KeySource, Screen, Key } from "./io.ts";
 import type { Theme } from "./theme.ts";
 import * as list from "./selectList.ts";
 import { permissionChoices, type PermChoice } from "./permissionDialog.ts";
+import { renderEffectBox } from "./render.ts";
+import type { DestructiveEffect } from "../permissions/destructiveEffects.ts";
 import { stringWidth } from "./width.ts";
 
 export interface PermPromptDeps {
@@ -18,20 +20,23 @@ export interface PermPromptInfo {
   toolName: string;
   reason?: string;
   preview?: string; // e.g. the bash command, or a diff, shown above the choices
+  effect?: DestructiveEffect; // set → DESTRUCTIVE: render the effect box, no "Always allow", Deny is the default
 }
 
 export function permissionPrompt(deps: PermPromptDeps, info: PermPromptInfo): Promise<PermChoice> {
   const { keys, screen, theme } = deps;
   return new Promise<PermChoice>((resolve) => {
-    let state = list.makeList(permissionChoices(info.toolName));
+    let state = list.makeList(permissionChoices(info.toolName, { allowAlways: !info.effect }));
     let lastRows = 0;
 
     const build = (): string => {
       const parts: string[] = [];
-      parts.push(theme.warn(`Allow ${info.toolName}?`) + (info.reason ? theme.dim(`  (${info.reason})`) : ""));
+      const head = info.effect ? theme.error(`Allow ${info.toolName}?  ⚠ destructive`) : theme.warn(`Allow ${info.toolName}?`);
+      parts.push(head + (info.reason && !info.effect ? theme.dim(`  (${info.reason})`) : ""));
       if (info.preview) parts.push(theme.dim(info.preview));
+      if (info.effect) parts.push(renderEffectBox(info.effect, screen.columns(), theme));
       parts.push(list.renderList(state, theme));
-      parts.push(theme.dim("↑/↓ move · Enter select · y allow · a always · n/Esc deny"));
+      parts.push(theme.dim(info.effect ? "↑/↓ move · Enter select · y allow once · n/Esc deny · (always-allow disabled for destructive commands)" : "↑/↓ move · Enter select · y allow · a always · n/Esc deny"));
       return parts.join("\n");
     };
     const countRows = (content: string): number => {
@@ -68,7 +73,7 @@ export function permissionPrompt(deps: PermPromptDeps, info: PermPromptInfo): Pr
 
     const onKey = (k: Key): void => {
       if (k.name === "y") return finish("allow");
-      if (k.name === "a") return finish("always");
+      if (k.name === "a" && !info.effect) return finish("always"); // no "always" for destructive commands
       if (k.name === "n" || k.name === "escape" || (k.ctrl && k.name === "c")) return finish("deny");
       const r = list.applyKey(state, k); // ↑/↓ navigate, Enter → chosen
       if (r.chosen !== undefined) return finish(r.chosen);

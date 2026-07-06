@@ -6,7 +6,14 @@ import type { ListItem } from "./selectList.ts";
 
 export type PermChoice = "allow" | "always" | "deny";
 
-export function permissionChoices(toolName: string): ListItem<PermChoice>[] {
+export function permissionChoices(toolName: string, opts: { allowAlways?: boolean } = {}): ListItem<PermChoice>[] {
+  // DESTRUCTIVE commands: no "Always allow" (never remembered), and Deny is index 0 so approval is a deliberate move.
+  if (opts.allowAlways === false) {
+    return [
+      { label: "Deny", value: "deny" },
+      { label: "Allow once", value: "allow" },
+    ];
+  }
   return [
     { label: "Allow once", value: "allow" },
     { label: `Always allow ${toolName}`, value: "always" },

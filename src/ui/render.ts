@@ -10,6 +10,7 @@ import { renderMarkdown } from "./markdown.ts";
 import { looksLikeDiff, renderDiff, diffStats, formatDiffStat, renderFileDiff } from "./diff.ts";
 import { formatContextMeter } from "./meter.ts";
 import { roundBox } from "./box.ts";
+import type { DestructiveEffect } from "../permissions/destructiveEffects.ts";
 
 export interface RenderCtx {
   theme: Theme;
@@ -131,6 +132,27 @@ export function parseChangeHeaders(content: string): { path: string; added: numb
 }
 
 /** A compact "what changed this turn" block: a total, then one line per file with its +N/-M. Pure. */
+/**
+ * The "smart 2-factor" effect box for a DESTRUCTIVE command — shown in the permission prompt so a hurried user still
+ * sees WHAT the command does before confirming. Auto-sizes + wraps like the plan/compaction boxes. Pure.
+ */
+export function renderEffectBox(effect: DestructiveEffect, cols: number, t: Theme): string {
+  const boxW = Math.min(Math.max(30, cols - 2), 74);
+  const textW = boxW - 4;
+  const labelW = 8;
+  const rows: string[] = [t.error(`⚠  ${effect.headline}`), ""];
+  const addField = (label: string, value: string, valStyle: (s: string) => string = (x) => x): void => {
+    const pieces = wrap(value, Math.max(8, textW - labelW)).split("\n");
+    pieces.forEach((piece, i) => rows.push((i === 0 ? t.dim(label.padEnd(labelW)) : " ".repeat(labelW)) + valStyle(piece)));
+  };
+  if (effect.target) addField("Target", effect.target, t.bold);
+  addField("Result", effect.result);
+  addField("Scope", effect.scope);
+  addField("Undo", (effect.reversible ? "✓ " : "✗ ") + effect.undoNote, effect.reversible ? t.dim : t.error);
+  if (effect.saferAlt) addField("Safer", effect.saferAlt, t.dim);
+  return roundBox(rows.join("\n"), boxW, t);
+}
+
 export function renderTurnChanges(changes: { path: string; added: number; removed: number }[], t: Theme): string {
   if (changes.length === 0) return "";
   const tot = changes.reduce((s, c) => ({ added: s.added + c.added, removed: s.removed + c.removed }), { added: 0, removed: 0 });

@@ -66,6 +66,18 @@ test("bypass mode allows mutating tools", () => {
   assert.equal(p.decide(mut("write_file")).decision, "allow");
 });
 
+test("auto-run backstop: bypass/acceptEdits still ASK a destructive-shaped shell command the precise classifier misses", () => {
+  // python's rmtree and an obfuscated rm are things the shell classifier structurally can't parse → without the
+  // tripwire they would AUTO-RUN in these modes. They must degrade to a confirm, never a silent run.
+  for (const mode of ["acceptEdits", "bypass"] as const) {
+    const p = createDefaultPermissions(mode);
+    assert.equal(p.decide(mut("bash", { command: 'python -c "import shutil; shutil.rmtree(\'/\')"' })).decision, "ask", `rmtree in ${mode}`);
+    // benign mutations still auto-run — these modes keep their purpose
+    assert.equal(p.decide(mut("bash", { command: "npm install" })).decision, "allow", `npm in ${mode}`);
+    assert.equal(p.decide(mut("bash", { command: "git commit -m wip" })).decision, "allow", `commit in ${mode}`);
+  }
+});
+
 // ---------------- the dangerous deny floor ----------------
 test("dangerous commands are denied — even in bypass mode", () => {
   for (const mode of ["default", "acceptEdits", "bypass"] as const) {
@@ -126,21 +138,9 @@ test("the hardened deny floor catches more destructive forms (and spares safe va
 
 test("deny floor is flag-ORDER independent for recursive force-delete (B3 — no new command families)", () => {
   const rule = dangerousCommandRule();
-  // PowerShell recursive force delete — every flag order + ri/rm aliases (same command, not enumeration)
-  for (const command of [
-    "Remove-Item -Recurse -Force C:\\x",
-    "Remove-Item -Force -Recurse C:\\x", // reordered — used to SLIP
-    "ri -Recurse -Force .",
-    "rm -Recurse -Force .", // PS rm alias
-    "Remove-Item C:\\x -Force -Recurse", // target between flags
-  ]) {
-    assert.equal(rule.when?.({ command }), true, command);
-  }
-  // Windows del recursive — any flag order (leading /f used to SLIP)
-  for (const command of ["del /f /s /q C:\\x", "del /s C:\\x", "del C:\\x /s"]) {
-    assert.equal(rule.when?.({ command }), true, command);
-  }
-  // POSIX rm recursive+force on a catastrophic target — every flag order (separated / long / interspersed)
+  // PowerShell/cmd recursive deletes moved to the TARGET-AWARE destructiveEffects classifier (catastrophic → deny,
+  // specific-folder → ask) — covered by destructiveEffects.test.ts + the destructive-guard decide() test below.
+  // POSIX rm recursive+force on a catastrophic target stays in the deny floor — every flag order:
   for (const command of [
     "rm -rf /",
     "rm -fr /", // combined, reversed
@@ -228,7 +228,7 @@ test("B13: an unrecognized shell command asks with an accurate (not 'mutating') 
   assert.match(p.decide(mut("write_file", { path: "a.txt" })).reason, /mutating/);
 });
 
-test("powershell auto-allows safe cmdlets; deny floor still blocks Remove-Item -Recurse -Force", () => {
+test("powershell auto-allows safe cmdlets; destructive guard: catastrophic delete deny, scoped delete ask", () => {
   const p = createDefaultPermissions("default");
   assert.equal(
     p.decide(mut("powershell", { command: "Get-Process | Sort-Object CPU -Descending | Select-Object -First 10" })).decision,
@@ -236,7 +236,28 @@ test("powershell auto-allows safe cmdlets; deny floor still blocks Remove-Item -
   );
   assert.equal(p.decide(mut("powershell", { command: "Get-Content app.config" })).decision, "allow");
   assert.equal(p.decide(mut("powershell", { command: "Remove-Item x" })).decision, "ask"); // not read-only → ask
-  assert.equal(p.decide(mut("powershell", { command: "Remove-Item . -Recurse -Force" })).decision, "deny"); // deny floor
+  assert.equal(p.decide(mut("powershell", { command: "Remove-Item C:\\Windows -Recurse -Force" })).decision, "deny"); // catastrophic → deny
+  const d = p.decide(mut("powershell", { command: "Remove-Item .\\build -Recurse -Force" }));
+  assert.equal(d.decision, "ask"); // a specific safe folder → ask (destructive guard), no longer hard-denied
+  assert.equal(d.confirmEveryTime, true);
+});
+
+test("destructive guard: catastrophic → deny; scoped → ask+confirmEveryTime; bypass/acceptEdits/remembered can't skip it", () => {
+  for (const mode of ["default", "bypass"] as const) {
+    assert.equal(createDefaultPermissions(mode).decide(mut("powershell", { command: "Remove-Item C:\\ -Recurse -Force" })).decision, "deny", mode);
+  }
+  for (const mode of ["default", "bypass", "acceptEdits"] as const) {
+    const d = createDefaultPermissions(mode).decide(mut("bash", { command: "git reset --hard" }));
+    assert.equal(d.decision, "ask", mode);
+    assert.equal(d.confirmEveryTime, true, mode);
+    assert.ok(d.effect, mode);
+  }
+  // a REMEMBERED "always allow" for the exact command must NOT promote a destructive command past the guard
+  const p = createDefaultPermissions("default");
+  p.addAllowRule({ tool: "bash", decision: "allow", commandPrefix: "git reset --hard" });
+  const d = p.decide(mut("bash", { command: "git reset --hard" }));
+  assert.equal(d.decision, "ask");
+  assert.equal(d.confirmEveryTime, true);
 });
 
 test("addAllowRule + commandPrefix: remembered command auto-allows (word-boundary); deny floor still wins", () => {

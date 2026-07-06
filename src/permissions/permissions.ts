@@ -13,6 +13,8 @@
 //   5. safe read-only bash command -> allow (bash is the universal exploration tool);
 //      then: read-only tool -> allow; plan -> deny; acceptEdits -> allow; else ask
 
+import { classifyCommand, looksPotentiallyDestructive, type DestructiveEffect } from "./destructiveEffects.ts";
+
 export type PermissionDecision = "allow" | "ask" | "deny";
 export type PermissionMode = "default" | "acceptEdits" | "plan" | "bypass";
 export const PERMISSION_MODES: readonly PermissionMode[] = ["default", "acceptEdits", "plan", "bypass"];
@@ -30,6 +32,8 @@ export interface PermissionRequest {
 export interface PermissionResult {
   decision: PermissionDecision;
   reason: string;
+  confirmEveryTime?: boolean; // DESTRUCTIVE guard: confirm this exact call every time; never auto-allow, never remember
+  effect?: DestructiveEffect; // the effect-box payload shown for a destructive command
 }
 
 export interface PermissionRule {
@@ -79,8 +83,9 @@ export const DANGEROUS_COMMAND_PATTERNS: RegExp[] = [
   /\b(shutdown|reboot|halt|poweroff)\b/i, // power state
   /\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(sh|bash|zsh)\b/i, // pipe download to shell
   /\bformat\s+[a-zA-Z]:/i, // Windows: format C:
-  /\b(?:Remove-Item|ri|rm)\b(?=[^\n]*-Recurse\b)(?=[^\n]*-Force\b)/i, // PS recursive force delete — any flag order, ri/rm aliases
-  /\bdel\b[^\n]*\s\/[sq]\b/i, // Windows del /s /q — any flag order (e.g. del /f /s /q)
+  // NOTE: PowerShell/cmd recursive deletes are NOT here — they moved to the TARGET-AWARE destructiveEffects classifier
+  // (a specific safe folder → ask; a drive/system root or unprovable target → deny), so `Remove-Item -Recurse -Force
+  // .\myproject` is no longer hard-denied. POSIX `rm -rf` on catastrophic targets stays above (already target-aware).
   /\bchmod\s+(-[a-z]*\s+)*-R[a-z]*\s+[^\n]*\b(777|000)\b/i, // chmod -R 777/000 (world-writable / lockout)
   /\bchown\s+(-[a-z]*\s+)*-R[a-z]*\s+[^\n]*\s(\/(\s|$)|\/etc\b|~(\/|\s|$))/i, // chown -R on / /etc ~
   /\bwipefs\b\s+\S/i, // wipe filesystem signatures
@@ -102,6 +107,33 @@ export function dangerousCommandRule(): PermissionRule {
       return DANGEROUS_COMMAND_PATTERNS.some((re) => re.test(cmd));
     },
   };
+}
+
+/** Classify a request's command field(s) into the destructive-guard tiers. Catastrophic wins across fields; each
+ *  field is classified SEPARATELY (never joined) so a lookahead can't match across a boundary.
+ *  OCP contract: this list is the guard's coverage surface. Any NEW tool that runs a shell command under a different
+ *  argument name (e.g. a future `exec`/`run` tool with an `args`/`code` field) MUST add that field here, or its
+ *  commands bypass the destructive guard entirely. Keep this the single place the field names live. */
+function classifyRequest(req: PermissionRequest): ReturnType<typeof classifyCommand> {
+  let destructive: ReturnType<typeof classifyCommand> = null;
+  for (const field of [req.args.command, req.args.cmd, req.args.script]) {
+    if (typeof field !== "string" || !field) continue;
+    const c = classifyCommand(field);
+    if (c?.tier === "catastrophic") return c; // catastrophic wins immediately (fail closed)
+    if (c?.tier === "destructive" && !destructive) destructive = c;
+  }
+  return destructive;
+}
+
+/** The auto-run backstop: does a shell request's command field merely LOOK destructive? High-recall + false-positive
+ *  tolerant (see looksPotentiallyDestructive) — used ONLY to make bypass/acceptEdits ask instead of silently running a
+ *  command the precise classifier may have missed. Same command-field surface as classifyRequest (OCP). */
+function tripwireShell(req: PermissionRequest): boolean {
+  if (req.toolName !== "bash" && req.toolName !== "powershell") return false;
+  for (const field of [req.args.command, req.args.cmd, req.args.script]) {
+    if (typeof field === "string" && field && looksPotentiallyDestructive(field)) return true;
+  }
+  return false;
 }
 
 // ---- safe read-only bash classification --------------------------------------------------
@@ -262,6 +294,24 @@ export class PermissionEngine {
     for (const r of this.cfg.deny) {
       if (ruleMatches(r, req)) {
         return { decision: "deny", reason: r.reason ?? `denied by rule for ${r.tool}` };
+      }
+    }
+    // 1b. DESTRUCTIVE-command guard (TARGET-AWARE). Catastrophic (a drive/system-root delete, or a target we can't
+    // prove is a specific safe folder) → DENY, a second fail-closed floor. Destructive-but-scoped → ASK EVERY TIME,
+    // placed BEFORE bypass (2) and allow rules (3) so neither bypass/acceptEdits mode NOR a remembered "always allow"
+    // can skip it; the prompt shows an effect box and the choice is NEVER remembered.
+    const cls = classifyRequest(req);
+    if (cls?.tier === "catastrophic") return { decision: "deny", reason: cls.reason };
+    if (cls?.tier === "destructive") return { decision: "ask", reason: cls.effect.headline, confirmEveryTime: true, effect: cls.effect };
+    // 1c. PERMANENT auto-run backstop. The precise guard above can NEVER be complete (an arbitrary shell string is
+    // undecidable). So the auto-run modes must not turn a classifier MISS into a silent destructive run: a command
+    // that merely LOOKS destructive still ASKS here, even under bypass/acceptEdits. Benign mutations (mkdir, npm
+    // install, git commit) don't trip it, so those modes keep their purpose; the catastrophic floor above is the hard
+    // guarantee. This is what makes a miss degrade to a confirm in EVERY mode, so the classifier isn't the sole
+    // boundary — see destructiveEffects.looksPotentiallyDestructive.
+    if (this.cfg.mode === "bypass" || this.cfg.mode === "acceptEdits") {
+      if (tripwireShell(req)) {
+        return { decision: "ask", reason: "a possibly-destructive shell command — confirm even in this mode", confirmEveryTime: true };
       }
     }
     // 2. bypass: allow everything that wasn't explicitly denied.

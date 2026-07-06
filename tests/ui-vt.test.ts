@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import { VTerminal, renderToGrid } from "./vtTerminal.ts";
 import { stringWidth } from "../src/ui/width.ts";
 import { makeTheme } from "../src/ui/theme.ts";
-import { renderEvent, renderPlanBox, renderCompactionBox } from "../src/ui/render.ts";
+import { renderEvent, renderPlanBox, renderCompactionBox, renderEffectBox } from "../src/ui/render.ts";
+import { explainDestructiveCommand } from "../src/permissions/destructiveEffects.ts";
 import { renderMarkdown } from "../src/ui/markdown.ts";
 import { isErDiagram, parseErDiagram, renderErDiagram } from "../src/ui/erDiagram.ts";
 import { renderDiff } from "../src/ui/diff.ts";
@@ -189,6 +190,19 @@ test("UI/todos: glyphs + text render; in-progress shows its activeForm", () => {
   const text = vt.visibleLines().join("\n");
   assert.ok(text.includes("Running tests"), "in-progress item shows activeForm");
   assert.ok(text.includes("Write docs") && text.includes("Fix the bug"));
+});
+
+test("UI/effect box (destructive-command 2FA): headline + fields render, no overflow across widths", () => {
+  const effect = explainDestructiveCommand("rm -rf ./build ./dist");
+  assert.ok(effect, "sample command is destructive");
+  for (const cols of [80, 60, 40]) {
+    const vt = renderToGrid(renderEffectBox(effect, cols, T), { cols, rows: 40 });
+    assertNoOverflow(vt, cols, `effect@${cols}`);
+    const text = vt.visibleLines().join("\n");
+    assert.ok(text.includes("PERMANENTLY DELETES"), "shows the red headline");
+    assert.ok(text.includes("cannot be undone"), "shows the undo note");
+    assert.ok(text.includes("./build"), "names the target");
+  }
 });
 
 test("UI/dashboard: per-agent rows render", () => {

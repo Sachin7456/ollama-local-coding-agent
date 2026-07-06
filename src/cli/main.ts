@@ -405,22 +405,22 @@ async function main(): Promise<void> {
     try {
       if (richInput && keySource && screenImpl) {
         const preview = typeof info.args.command === "string" ? info.args.command : undefined;
-        choice = await permissionPrompt({ keys: keySource, screen: screenImpl, theme }, { toolName: info.toolName, reason: info.reason, preview });
+        choice = await permissionPrompt({ keys: keySource, screen: screenImpl, theme }, { toolName: info.toolName, reason: info.reason, preview, effect: info.effect });
       } else {
-        const reply = parseAskReply(
-          await ask(
-            `\n⚠️  Allow ${info.toolName}(${JSON.stringify(info.args)})?  [${info.reason}]  (y = once · a = always · N = no) `,
-          ),
-        );
-        choice = reply === "no" ? "deny" : reply === "always" ? "always" : "allow";
+        // Plain path: for a destructive command show the effect + drop "a = always" (it is never remembered).
+        if (info.effect) console.log(theme.error(`  ⚠ ${info.effect.headline}`) + theme.dim(`  — ${info.effect.result}`));
+        const opts = info.confirmEveryTime ? "y = once · N = no" : "y = once · a = always · N = no";
+        const reply = parseAskReply(await ask(`\n⚠️  Allow ${info.toolName}(${JSON.stringify(info.args)})?  [${info.reason}]  (${opts}) `));
+        choice = reply === "no" ? "deny" : reply === "always" && !info.confirmEveryTime ? "always" : "allow";
       }
     } finally {
       clearTimeout(askNotify);
       askPending = false;
     }
     if (choice === "deny") return false;
-    if (choice === "always") {
+    if (choice === "always" && !info.confirmEveryTime) {
       // "Always allow" remembers a shell COMMAND (prefix) — grows the auto-allow set without code edits.
+      // NEVER for a destructive command (info.confirmEveryTime): the guard must ask every single time.
       const cmd = typeof info.args.command === "string" ? info.args.command.trim() : "";
       if (cmd && (info.toolName === "bash" || info.toolName === "powershell")) {
         permissions.addAllowRule({ tool: info.toolName, decision: "allow", commandPrefix: cmd, reason: "remembered (always allow)" });

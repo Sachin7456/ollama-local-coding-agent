@@ -13,6 +13,7 @@ import { type ChatMessage, type ToolCall, type ChatResult } from "../model/ollam
 import type { ModelClient } from "../model/modelClient.ts";
 import { ToolRegistry, type ToolContext } from "../tools/tools.ts";
 import { PermissionEngine, requestFromTool, type PermissionDecision } from "../permissions/permissions.ts";
+import type { DestructiveEffect } from "../permissions/destructiveEffects.ts";
 import { recoverToolCallsFromContent, stripThink } from "../agent/toolCallRecovery.ts";
 import { Semaphore } from "../orchestration/gate.ts";
 import { shouldCompact, compactConversation, truncateToolResults, type CompactionOptions } from "../state/compaction.ts";
@@ -21,6 +22,8 @@ export interface AskInfo {
   toolName: string;
   args: Record<string, unknown>;
   reason: string;
+  confirmEveryTime?: boolean; // DESTRUCTIVE: confirm every time — the handler must NOT offer/remember "always allow"
+  effect?: DestructiveEffect; // effect-box payload the handler renders in the prompt
 }
 /** Interactive approval callback for "ask" decisions. Returns true to allow. */
 export type AskHandler = (info: AskInfo) => Promise<boolean> | boolean;
@@ -282,7 +285,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<AgentResult> {
         return { id: call.id, name, args, readOnly: tool.readOnly, decision: "allow", needsDispatch: true, content: "", effect: "reset" };
       }
       if (verdict.decision === "ask") {
-        const approved = opts.onAsk ? await opts.onAsk({ toolName: name, args, reason: verdict.reason }) : false;
+        const approved = opts.onAsk ? await opts.onAsk({ toolName: name, args, reason: verdict.reason, confirmEveryTime: verdict.confirmEveryTime, effect: verdict.effect }) : false;
         if (approved) {
           return { id: call.id, name, args, readOnly: tool.readOnly, decision: "allow", needsDispatch: true, content: "", effect: "reset" };
         }

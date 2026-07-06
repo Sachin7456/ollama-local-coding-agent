@@ -29,3 +29,8 @@ test("permissionChoices: allow / always / deny with the tool name", () => {
   assert.deepEqual(c.map((x) => x.value), ["allow", "always", "deny"]);
   assert.ok(c[1].label.includes("bash"));
 });
+
+test("permissionChoices: destructive (allowAlways:false) → no 'always', Deny is the default (index 0)", () => {
+  const c = permissionChoices("bash", { allowAlways: false });
+  assert.deepEqual(c.map((x) => x.value), ["deny", "allow"]); // no "always"; Deny first so it's pre-selected
+});
