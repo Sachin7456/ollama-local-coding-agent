@@ -207,6 +207,21 @@ async function main(): Promise<void> {
   let pendingResumePreface: string | null = null;
   // The last task's stop reason — /GoOn only offers to continue right after a tap-out (max_turns / loop / breaker).
   let lastStopReason: string | null = null;
+  // EPHEMERAL: the checklist to show ONCE, in the next composer's top rule, right after a tap-out — so you can see
+  // what's done/left before choosing. It is NEVER committed to the transcript; it's part of the composer frame, so it
+  // vanishes the instant you submit anything (a new task, /GoOn, any command). Cleared one-shot after that composer.
+  let tapoutTodos: string | null = null;
+  const renderTapoutTodos = (msgs: ChatMessage[]): string | null => {
+    const list = latestTodoList(msgs);
+    if (!list) return null;
+    // CAP the height: the header rides the composer's top rule, and a frame taller than the viewport would scroll its
+    // top rows into scrollback where the composer's erase can't reach them — leaking the checklist into the transcript
+    // (the exact thing this must never do). Keep the label + up to CAP lines; truncate the rest.
+    const CAP = 10;
+    const lines = colorizeTodoLines(list, theme);
+    const shown = lines.length > CAP ? [...lines.slice(0, CAP), theme.dim(`  …(+${lines.length - CAP} more)`)] : lines;
+    return theme.dim("  ⏸ stopped here — /GoOn to continue where it left off:") + "\n" + shown.join("\n");
+  };
   // Persist the chosen model as the default so the next launch starts on it (best-effort — never blocks). A one-off
   // `--model X` on the command line does NOT persist (explicit override); only an in-session /model switch does.
   const rememberDefaultModel = (tag: string): void => {
@@ -1225,9 +1240,12 @@ async function main(): Promise<void> {
       }
       // A live completion resolves any earlier tap-out note left in THIS session (e.g. tapped out → /max-turns →
       // continued to done), so a later --resume doesn't wrongly tell the model to continue finished work.
-      if (res.stopReason === "completed" && session.meta.resume) {
-        setSessionResume(session.id, "");
-        session.meta.resume = undefined;
+      if (res.stopReason === "completed") {
+        tapoutTodos = null; // a later turn (queue drain / plan recursion) finished the work → drop the pending header
+        if (session.meta.resume) {
+          setSessionResume(session.id, "");
+          session.meta.resume = undefined;
+        }
       }
       // Tap-out (limit / loop / circuit breaker — NOT a user Ctrl+C): save a short "where was I" note so a rerun or
       // /resume continues instead of restarting, and tell the user how to keep going. Aborted = the user chose to
@@ -1236,6 +1254,7 @@ async function main(): Promise<void> {
         const note = buildResumeNote(res.messages); // already secret-masked inside buildResumeNote (persisted + re-injected)
         setSessionResume(session.id, note, res.stopReason);
         session.meta.resume = { note, stop: res.stopReason };
+        tapoutTodos = renderTapoutTodos(res.messages); // show the checklist ONCE at the next composer (ephemeral, not committed)
         const hint = res.stopReason === "max_turns"
           ? "↩ progress saved — /GoOn to keep going now, /max-turns N to raise the limit, or /resume it later"
           : "↩ progress saved — rerun or /resume this chat to continue where it left off";
@@ -1780,6 +1799,10 @@ async function main(): Promise<void> {
         // model). Only after a REAL turn (pendingFollowUps); clear stale ones so the box doesn't flash old text.
         const willGen = pendingFollowUps && suggestFollowUps;
         pendingFollowUps = false;
+        // The ephemeral tap-out checklist rides the composer's TOP rule for THIS composer only (captured here), then
+        // cleared — so it shows once, vanishes the moment you submit, and never touches the transcript.
+        const composerHeader = tapoutTodos ? tapoutTodos + "\n" : "";
+        tapoutTodos = null;
         if (willGen) lastFollowUps = [];
         const myGen = ++followUpGen;
         const ctlRef: { set: ((s: string[]) => void) | null } = { set: null };
@@ -1787,14 +1810,14 @@ async function main(): Promise<void> {
           { keys: keySource, screen: screenImpl, theme },
           {
             prompt: theme.accent("❯ "),
-            statusLine: labeledRule(cols(), theme, composerLabel()),
+            statusLine: composerHeader + labeledRule(cols(), theme, composerLabel()),
             footerLine: labeledRule(cols(), theme) + "\n" + ctxWarnLine + status,
             history: richHistory,
             files,
             onModeCycle: () => {
               permissions.setMode(cycleMode(permissions.mode)); // Shift+Tab → BOTH mode badges refresh in place
               return {
-                statusLine: labeledRule(cols(), theme, composerLabel()),
+                statusLine: composerHeader + labeledRule(cols(), theme, composerLabel()),
                 footerLine: labeledRule(cols(), theme) + "\n" + statusNow(),
               };
             },
