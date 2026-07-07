@@ -20,7 +20,8 @@ import { preflight, formatPreflight, checkMemoryHeadroom } from "../cli/prefligh
 import { interruptAction, shellGuidance, parseAskReply, parseTrustReply, runLines, isCommandLine } from "../cli/repl.ts";
 import { Semaphore } from "../orchestration/gate.ts";
 import { runOrchestrator } from "../orchestration/orchestrator.ts";
-import { Session, listSessions, validateAndRecoverCwd, setSessionTitle, sessionTitle, harnessDir, deleteSession, pruneEmptySessions } from "../state/session.ts";
+import { Session, listSessions, validateAndRecoverCwd, setSessionTitle, setSessionResume, sessionTitle, harnessDir, deleteSession, pruneEmptySessions } from "../state/session.ts";
+import { buildResumeNote, resumePreface } from "../state/resumeNote.ts";
 import { runSelect } from "../ui/runSelect.ts";
 import { rememberTool, recallTool, buildMemoryBlock } from "../state/memory.ts";
 import { performStartupMigrations } from "../state/migration.ts";
@@ -48,7 +49,7 @@ import { searchTranscript } from "../ui/transcriptSearch.ts";
 import { permissionPrompt } from "../ui/permissionPrompt.ts";
 import type { PermChoice } from "../ui/permissionDialog.ts";
 import { renderEvent, renderEventJson, colorizeTodoLines, toolCallLabel, compactToolLine, renderPlanBox, renderCompactionBox, parseChangeHeaders, renderTurnChanges } from "../ui/render.ts";
-import { summarizeToolRun, foldsIntoSummary } from "../ui/toolSummary.ts";
+import { summarizeToolRun, foldsIntoSummary, isShellTool, isShellSuccess, shellResultSummary } from "../ui/toolSummary.ts";
 import { listFiles } from "../ui/fileMentions.ts";
 import { runShell } from "../ui/shellMode.ts";
 import { readInput } from "../ui/inputController.ts";
@@ -196,6 +197,13 @@ async function main(): Promise<void> {
   // activeModel + workerModel are TAGS (registry keys), not names — routing/compaction/clientFor all key by tag,
   // and a compat tag (e.g. "gpt-oss-120b") can differ from its provider-prefixed wire name.
   let activeModel = resolveModelTag(args.model ?? prefs.defaultModel);
+  // Turn budget per task: CLI `--max-turns` wins, else env QWEN_HARNESS_MAX_TURNS, else 25. Mutable — `/max-turns N`
+  // changes it live, and /GoOn (later) raises it to continue. Big builds that tapped out just need a higher number.
+  let maxTurns = args.maxTurns ?? (Math.trunc(Number(process.env.QWEN_HARNESS_MAX_TURNS)) || 25);
+  if (!(maxTurns > 0)) maxTurns = 25;
+  // Seeded when a tapped-out session is resumed: injected ONCE into the next task message so the model continues
+  // instead of restarting, then cleared. Null the rest of the time (a fresh task gets no preface).
+  let pendingResumePreface: string | null = null;
   // Persist the chosen model as the default so the next launch starts on it (best-effort — never blocks). A one-off
   // `--model X` on the command line does NOT persist (explicit override); only an in-session /model switch does.
   const rememberDefaultModel = (tag: string): void => {
@@ -252,6 +260,17 @@ async function main(): Promise<void> {
   // Session persistence: resume an existing transcript or start a fresh one.
   let history: ChatMessage[] = [];
   let session: Session;
+  // If the reopened chat had tapped out, arm the "where you left off" preface for the next task message (once), and
+  // clear it on disk so a later resume doesn't re-inject a stale note.
+  const seedResumeNote = (sess: Session): void => {
+    // AUTHORITATIVE set-or-clear: switching to a session with no tap-out note must also CLEAR any stale armed preface
+    // from a previous session (else A's "continue where you left off" leaks into unrelated B's first task).
+    const r = sess.meta.resume;
+    pendingResumePreface = r?.note ? resumePreface(r.note) : null;
+    // The on-disk note is cleared only when the preface is actually CONSUMED (in runTask) — so a resume where the user
+    // only runs slash-commands (or exits) keeps the note for the next resume instead of losing it.
+    if (r?.note) console.log(theme.dim(`  ↩ continuing where this chat left off`));
+  };
   if (args.resume) {
     try {
       const opened = Session.open(args.resume);
@@ -270,6 +289,7 @@ async function main(): Promise<void> {
       console.log(`resumed session ${session.id} (${history.length} messages)`);
       const recap = lastAskRecap(history);
       if (recap) console.log(`  ${recap}`); // same recap the in-chat /resume prints — --resume was missing it
+      seedResumeNote(session);
     } catch (e) {
       console.error(`⛔ ${(e as Error).message}`);
       process.exit(1);
@@ -944,6 +964,15 @@ async function main(): Promise<void> {
           drawFooterSpinner();
           return;
         }
+        // UI-1: a shell command's stdout would flood the transcript — collapse a SUCCESS (exit 0, no timeout) to one
+        // receipt line (`↳ ran <cmd> — N lines`). A FAILED command (non-zero exit / timeout) is NOT collapsed — it
+        // falls through to the full render so the failure stays visible. The model always got the full output.
+        if (isShellTool(e.tool) && e.decision !== "deny" && isShellSuccess(e.content)) {
+          flushToolRun();
+          footer.commit(theme.dim(`↳ ${shellResultSummary(label, e.content)}`) + "\n");
+          drawFooterSpinner();
+          return;
+        }
         flushToolRun(); // a detail-carrying line follows — emit the pending summary above it first
         let line: string;
         if (e.decision === "deny" || !ok) {
@@ -962,6 +991,11 @@ async function main(): Promise<void> {
         return;
       }
       flushToolRun(); // emit any pending "read N files · …" summary before this event's own committed line
+      // UI-1 (non-pinned): collapse a shell SUCCESS to one receipt line; a failure falls through to the full render.
+      if (e.type === "tool_result" && isShellTool(e.tool) && e.decision !== "deny" && isShellSuccess(e.content)) {
+        console.log(theme.dim(`↳ ${shellResultSummary(e.tool, e.content)}`));
+        return;
+      }
       if (e.type === "tool_result" && e.tool === "present_plan" && !e.content.startsWith("Error")) {
         pendingPlan = e.content; // non-pinned path also feeds the approval preview (it still commits the box below)
       }
@@ -1014,6 +1048,14 @@ async function main(): Promise<void> {
         if (footer) drawFooterSpinner();
         return;
       }
+      // UI-1 (multi-agent): collapse a shell SUCCESS to a receipt line here too — the orchestrator (footer mode) and
+      // every scope (plain mode) would otherwise flood with full stdout. A worker in FOOTER mode stays panel-only
+      // (handled just below), so it's excluded here. A failure falls through to the full render.
+      if (e.type === "tool_result" && isShellTool(e.tool) && e.decision !== "deny" && isShellSuccess(e.content) && !(footer && isWorker)) {
+        const receipt = theme.dim(`↳ ${isWorker ? scope + " · " : ""}${shellResultSummary(e.tool, e.content)}`);
+        if (footer) { footer.commit(receipt + "\n"); drawFooterSpinner(); } else console.log(receipt);
+        return;
+      }
       // Footer (pinned multi) mode: subagents live ENTIRELY in the panel — the user sees their task + token count,
       // nothing else (their tool calls, diffs and chatter are the ORCHESTRATOR's concern, not the user's). Only the
       // orchestrator's own output + final synthesis commit to the transcript, keeping the view clean.
@@ -1063,6 +1105,14 @@ async function main(): Promise<void> {
         })
       : () => {};
     try {
+      // Resume-continuation: if we just reopened a tapped-out chat, fold the "where you left off" preface into THIS
+      // task message (once), so the model continues from there. Cleared immediately so later turns are untouched.
+      if (pendingResumePreface) {
+        text = `${pendingResumePreface}\n\n${text}`;
+        pendingResumePreface = null;
+        setSessionResume(session.id, ""); // consumed now → clear the on-disk note so a later resume doesn't re-inject it
+        session.meta.resume = undefined;
+      }
       if (footer) {
         drawFooterSpinner();
         footerInterval = setInterval(() => {
@@ -1088,7 +1138,7 @@ async function main(): Promise<void> {
               projectRules, // A8: a trusted project's rules apply in multi-agent mode too
               signal: ac.signal,
             },
-            maxTurns: args.maxTurns ?? 25,
+            maxTurns,
             priorMessages,
             onMessage,
             compaction,
@@ -1128,7 +1178,7 @@ async function main(): Promise<void> {
               }
             },
             onEvent: onEventSingle,
-            maxTurns: args.maxTurns ?? 25,
+            maxTurns,
             priorMessages,
             onMessage,
             compaction,
@@ -1163,6 +1213,25 @@ async function main(): Promise<void> {
         // strands the frame); once frozen/cleared on cancel, a plain log is correct.
         if (footer && !footerFrozen) footer.commit(`\n[stopped: ${res.stopReason}]`);
         else console.log(`\n[stopped: ${res.stopReason}]`);
+      }
+      // A live completion resolves any earlier tap-out note left in THIS session (e.g. tapped out → /max-turns →
+      // continued to done), so a later --resume doesn't wrongly tell the model to continue finished work.
+      if (res.stopReason === "completed" && session.meta.resume) {
+        setSessionResume(session.id, "");
+        session.meta.resume = undefined;
+      }
+      // Tap-out (limit / loop / circuit breaker — NOT a user Ctrl+C): save a short "where was I" note so a rerun or
+      // /resume continues instead of restarting, and tell the user how to keep going. Aborted = the user chose to
+      // stop, so no note.
+      if (res.stopReason !== "completed" && res.stopReason !== "aborted") {
+        const note = buildResumeNote(res.messages); // already secret-masked inside buildResumeNote (persisted + re-injected)
+        setSessionResume(session.id, note, res.stopReason);
+        session.meta.resume = { note, stop: res.stopReason };
+        const hint = res.stopReason === "max_turns"
+          ? "↩ progress saved — rerun or /resume to continue where it left off; /max-turns N raises the limit"
+          : "↩ progress saved — rerun or /resume this chat to continue where it left off";
+        if (footer && !footerFrozen) footer.commit("\n" + theme.dim(`  ${hint}`));
+        else console.log(theme.dim(`  ${hint}`));
       }
     } finally {
       stopTurnFooter = null;
@@ -1260,6 +1329,7 @@ async function main(): Promise<void> {
           discardCurrentIfEmpty(); // don't leave the just-abandoned empty chat behind
           session = Session.create({ model: activeModel, cwd: ctx.cwd });
           history = [];
+          pendingResumePreface = null; // a fresh session must not inherit a stale "continue where you left off" preface
           console.log(`started new session ${session.id}`);
           return true;
         }
@@ -1423,6 +1493,7 @@ async function main(): Promise<void> {
             console.log(theme.ok(`resumed ${session.id} (${history.length} messages)`));
             const recap = lastAskRecap(history); // shared with the --resume CLI path; secrets masked inside
             if (recap) console.log(theme.dim(`  ${recap}`));
+            seedResumeNote(session);
           } catch (e) {
             console.log(`(couldn't open: ${(e as Error).message})`);
           }
@@ -1441,6 +1512,18 @@ async function main(): Promise<void> {
           } catch (e) {
             console.log(`(couldn't rename: ${(e as Error).message})`);
           }
+          return true;
+        }
+        case "max-turns": {
+          if (!arg) {
+            console.log(theme.dim(`max turns per task: ${maxTurns}  —  use /max-turns N (or env QWEN_HARNESS_MAX_TURNS)`));
+            return true;
+          }
+          const n = Math.trunc(Number(arg));
+          if (Number.isFinite(n) && n > 0) {
+            maxTurns = n;
+            console.log(theme.ok(`max turns per task -> ${maxTurns}`));
+          } else console.log(`(need a positive number, e.g. /max-turns 50)`);
           return true;
         }
         case "compact": {

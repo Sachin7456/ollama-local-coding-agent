@@ -1,6 +1,27 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { summarizeToolRun, isAggregatableTool, foldsIntoSummary } from "../src/ui/toolSummary.ts";
+import { summarizeToolRun, isAggregatableTool, foldsIntoSummary, isShellTool, isShellSuccess, shellResultSummary } from "../src/ui/toolSummary.ts";
+
+test("isShellSuccess: only exit 0 (no timeout) collapses; a failure/timeout stays visible", () => {
+  assert.equal(isShellSuccess("exit code: 0\nhello"), true);
+  assert.equal(isShellSuccess("exit code: 0\n(no output)"), true);
+  assert.equal(isShellSuccess("exit code: 1\nboom"), false); // a failed command must NOT collapse (would hide it)
+  assert.equal(isShellSuccess("exit code: 127\ncommand not found"), false);
+  assert.equal(isShellSuccess("timed out after 5000ms; exit code: 0\n…"), false); // a timeout is not a success
+  assert.equal(isShellSuccess("Error running bash: …"), false);
+});
+
+test("shellResultSummary: receipt counts REAL output only — strips the `exit code:` framing (UI-1 flood fix)", () => {
+  assert.equal(isShellTool("powershell"), true);
+  assert.equal(isShellTool("bash"), true);
+  assert.equal(isShellTool("read_file"), false);
+  // real framed content: the `exit code: 0` header must NOT be counted as a line (this was the "4 lines for 3" bug)
+  assert.equal(shellResultSummary("Get-ChildItem", "exit code: 0\na\nb\nc"), "ran Get-ChildItem — 3 lines");
+  assert.equal(shellResultSummary("ls", "exit code: 0\nonly one line"), "ran ls — 1 line");
+  assert.equal(shellResultSummary("mkdir x", "exit code: 0\n(no output)"), "ran mkdir x — no output");
+  assert.equal(shellResultSummary("", "exit code: 0\nx"), "ran command — 1 line"); // empty label fallback
+  assert.ok(shellResultSummary("x".repeat(80), "exit code: 0\ny").startsWith("ran " + "x".repeat(59) + "…")); // long cmd truncated
+});
 
 test("foldsIntoSummary: plain successes fold; refusals / no-ops / errors do NOT (they keep their own line)", () => {
   assert.equal(foldsIntoSummary("read_file", "…file contents…"), true);

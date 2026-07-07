@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { Session, listSessions, validateAndRecoverCwd, setSessionTitle, sessionTitle, deleteSession, pruneEmptySessions } from "../src/state/session.ts";
+import { Session, listSessions, validateAndRecoverCwd, setSessionTitle, setSessionResume, sessionTitle, deleteSession, pruneEmptySessions } from "../src/state/session.ts";
 import { OllamaClient } from "../src/model/ollamaClient.ts";
 import { runAgent } from "../src/agent/agent.ts";
 import { createDefaultRegistry } from "../src/tools/tools.ts";
@@ -22,6 +22,17 @@ before(async () => {
 after(async () => {
   delete process.env.QWEN_HARNESS_DIR;
   if (tmp) await fs.rm(tmp, { recursive: true, force: true });
+});
+
+test("session resume note: set (append-only) → load → clear with an empty note (tap-out resume)", () => {
+  const s = Session.create({ cwd: tmp, title: "big build" });
+  s.appendMessage({ role: "user", content: "build it" });
+  assert.equal(Session.load(s.id).meta.resume, undefined); // none by default
+  setSessionResume(s.id, "DONE: entity · NEXT: controller", "max_turns");
+  const loaded = Session.load(s.id).meta.resume;
+  assert.deepEqual(loaded, { note: "DONE: entity · NEXT: controller", stop: "max_turns" });
+  setSessionResume(s.id, ""); // an empty note CLEARS it (injected once, then gone)
+  assert.equal(Session.load(s.id).meta.resume, undefined);
 });
 
 test("session titles: create / rename (append-only) / load + sessionTitle + listSessions", () => {

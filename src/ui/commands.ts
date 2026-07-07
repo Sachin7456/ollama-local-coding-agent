@@ -27,6 +27,7 @@ export const COMMANDS: CommandSpec[] = [
   { name: "resume", summary: "switch to another saved session (searchable picker)" },
   { name: "rename", usage: "<title>", summary: "name this session (for search / resume)" },
   { name: "compact", summary: "summarize the conversation to free up context" },
+  { name: "max-turns", usage: "<N>", summary: "set the turn budget per task (or env QWEN_HARNESS_MAX_TURNS)" },
   { name: "editor", summary: "compose your message in $EDITOR" },
   { name: "image", usage: "<path>", summary: "show an image inline (iTerm2/kitty terminals) or print its path" },
   { name: "copy", summary: "copy the last answer to the system clipboard (OSC-52)" },

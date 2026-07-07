@@ -19,6 +19,7 @@ export interface SessionMeta {
   model?: string;
   cwd?: string;
   title?: string; // user-given name (via /rename), for search/resume
+  resume?: { note: string; stop: string }; // set when the run tapped out (max_turns/loop/…); a short "where was I" note to inject on the next resume, then cleared
 }
 
 export interface SessionSummary {
@@ -125,6 +126,7 @@ export class Session {
     const lines = fs.readFileSync(file, "utf8").split("\n").filter((l) => l.trim());
     let meta: SessionMeta | null = null;
     let latestTitle: string | undefined; // a later `/rename` appends a title line; last one wins
+    let latestResume: { note: string; stop: string } | undefined; // a later empty-note `resume` line CLEARS it
     const messages: ChatMessage[] = [];
     for (const line of lines) {
       let e: Record<string, unknown>;
@@ -137,12 +139,15 @@ export class Session {
         meta = { id: String(e.id), createdAt: String(e.createdAt), model: e.model as string | undefined, cwd: e.cwd as string | undefined, title: e.title as string | undefined };
       } else if (e.type === "title" && typeof e.title === "string") {
         latestTitle = e.title;
+      } else if (e.type === "resume" && typeof e.note === "string") {
+        latestResume = e.note ? { note: e.note, stop: String(e.stop ?? "") } : undefined; // empty note = cleared
       } else if (e.type === "message" && e.message) {
         messages.push(e.message as ChatMessage);
       }
     }
     const m = meta ?? { id, createdAt: "unknown" };
     if (latestTitle !== undefined) m.title = latestTitle;
+    if (latestResume !== undefined) m.resume = latestResume;
     return { meta: m, messages };
   }
 
@@ -167,6 +172,13 @@ export function setSessionTitle(id: string, title: string): void {
   const file = sessionFile(id);
   if (!fs.existsSync(file)) throw new Error(`Session not found: ${id}`);
   fs.appendFileSync(file, JSON.stringify({ type: "title", ts: new Date().toISOString(), title }) + "\n");
+}
+
+/** Record (or CLEAR, with an empty note) a tap-out resume note — append-only, latest wins, like the title line. */
+export function setSessionResume(id: string, note: string, stop = ""): void {
+  const file = sessionFile(id);
+  if (!fs.existsSync(file)) return; // best-effort — a missing session file just means nothing to annotate
+  fs.appendFileSync(file, JSON.stringify({ type: "resume", ts: new Date().toISOString(), note, stop }) + "\n");
 }
 
 /** Delete a session's transcript file (best-effort — a missing file is not an error). */

@@ -43,6 +43,30 @@ export function foldsIntoSummary(tool: string, content: string): boolean {
   return true;
 }
 
+const SHELL_TOOLS = new Set(["bash", "powershell"]);
+/** A shell command tool whose full stdout would otherwise flood the transcript. */
+export function isShellTool(tool: string): boolean {
+  return SHELL_TOOLS.has(tool);
+}
+
+// A shell tool_result is framed by tools.formatShellOutput as `[timed out after …; ]exit code: N\n<output>`.
+const SHELL_FRAME = /^(?:timed out after \d+ms; )?exit code: -?\d+\r?\n/;
+/** Only a SUCCESS (exit 0, no timeout) may collapse — a failed command must stay visible in full. */
+export function isShellSuccess(content: string): boolean {
+  return /^exit code: 0(?:\r?\n|$)/.test(content);
+}
+
+/** One-line receipt for a shell command's output (the flood fix): `ran <cmd> — N lines`. The MODEL still receives the
+ *  full stdout — only the transcript is collapsed. `label` is the command (footer path) or the tool name (fallback).
+ *  Counts REAL output lines only — strips the `exit code: N` framing header and treats `(no output)` as zero. */
+export function shellResultSummary(label: string, content: string): string {
+  const body = content.replace(SHELL_FRAME, "").replace(/\s+$/, "");
+  const n = !body || body === "(no output)" ? 0 : body.split("\n").length;
+  const cmd = (label || "command").trim();
+  const shown = cmd.length > 60 ? cmd.slice(0, 59) + "…" : cmd;
+  return `ran ${shown} — ${n === 0 ? "no output" : `${n} line${n === 1 ? "" : "s"}`}`;
+}
+
 /**
  * Build the compact summary for a run of tool items (order = first appearance of each category). Non-aggregatable
  * tools are ignored; returns "" when there is nothing to summarize.

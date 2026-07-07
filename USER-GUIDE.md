@@ -240,10 +240,14 @@ npm start
 | `.\qwen.cmd --resume <id>` | continue a past session (or `-r`) |
 | `.\qwen.cmd --list-sessions` | list your saved sessions |
 | `.\qwen.cmd --mode acceptEdits "task"` | start in a permission mode (default / acceptEdits / plan / bypass) |
-| `.\qwen.cmd --max-turns 20 "task"` | cap how many steps a one-shot task may take |
+| `.\qwen.cmd --max-turns 40 "task"` | cap how many steps a task may take (or env `QWEN_HARNESS_MAX_TURNS`, or `/max-turns 40` in chat) |
 | `.\qwen.cmd "task" --output-format json` | machine-readable output for scripts/pipes (or `--json`) |
 
 > With `npm start` the flags go **after `--`**, e.g. `npm start -- --model deepseek-reasoner "task"`.
+
+> **If a task hits the step limit** it saves a short "where I was" note and prints how to continue. Just reopen the
+> chat (rerun or `--resume <id>` / `/resume`) and it picks up where it left off instead of restarting — raise the limit
+> with `/max-turns N` if it keeps running long.
 
 You'll see a few lines like these:
 ```
