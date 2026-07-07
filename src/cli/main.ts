@@ -49,6 +49,7 @@ import { searchTranscript } from "../ui/transcriptSearch.ts";
 import { permissionPrompt } from "../ui/permissionPrompt.ts";
 import type { PermChoice } from "../ui/permissionDialog.ts";
 import { renderEvent, renderEventJson, colorizeTodoLines, toolCallLabel, compactToolLine, renderPlanBox, renderCompactionBox, parseChangeHeaders, renderTurnChanges } from "../ui/render.ts";
+import { latestTodoList } from "../ui/todo.ts";
 import { summarizeToolRun, foldsIntoSummary, isShellTool, isShellSuccess, shellResultSummary } from "../ui/toolSummary.ts";
 import { listFiles } from "../ui/fileMentions.ts";
 import { runShell } from "../ui/shellMode.ts";
@@ -794,7 +795,11 @@ async function main(): Promise<void> {
     // Live subagent panel (multi mode): worker#N → its task + running-token count + done flag. Fresh each turn.
     const agentPanel = new Map<string, { task: string; tokens: number; done: boolean }>();
     let tokenBuf = "";
-    let liveTodos: string | null = null; // latest todo_write list — PINNED in the footer, ticks update in place
+    // Seed from the LAST todo_write ONLY when this task is a CONTINUATION — a resumed tapped-out session
+    // (session.meta.resume set) or a /GoOn (lastStopReason still a tap-out here) — so the checklist re-pins with its
+    // state. A fresh ask after a clean completion stays blank (no stale checklist from an unrelated prior task).
+    const isContinuation = !!session.meta.resume || lastStopReason === "max_turns" || lastStopReason === "loop" || lastStopReason === "circuit_breaker";
+    let liveTodos: string | null = isContinuation ? latestTodoList(history) : null; // latest todo_write list — PINNED in the footer, ticks update in place
     let livePlan: string | null = null; // latest present_plan — a footer hint while working (latest wins, no dupes)
     pendingPlan = null; // reset the outer plan handed to the approval step
     const liveActivity: { name: string; label: string }[] = []; // tools IN FLIGHT — shown live in the footer, then
