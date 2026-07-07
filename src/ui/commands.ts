@@ -28,6 +28,7 @@ export const COMMANDS: CommandSpec[] = [
   { name: "rename", usage: "<title>", summary: "name this session (for search / resume)" },
   { name: "compact", summary: "summarize the conversation to free up context" },
   { name: "max-turns", usage: "<N>", summary: "set the turn budget per task (or env QWEN_HARNESS_MAX_TURNS)" },
+  { name: "goon", summary: "after a task hits the turn limit: keep going (once / until done / stop)" },
   { name: "editor", summary: "compose your message in $EDITOR" },
   { name: "image", usage: "<path>", summary: "show an image inline (iTerm2/kitty terminals) or print its path" },
   { name: "copy", summary: "copy the last answer to the system clipboard (OSC-52)" },

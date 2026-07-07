@@ -1,6 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildResumeNote, resumePreface } from "../src/state/resumeNote.ts";
+import { buildResumeNote, resumePreface, goOnHardCap } from "../src/state/resumeNote.ts";
+
+test("goOnHardCap: /GoOn 'complete' is 10× the budget but capped at 200 (a stuck model still taps out)", () => {
+  assert.equal(goOnHardCap(25), 200); // 10×25=250 → capped to 200
+  assert.equal(goOnHardCap(5), 50); // 10×5=50, under the cap
+  assert.equal(goOnHardCap(1), 10); // 10×1=10
+  assert.equal(goOnHardCap(200), 200); // already at the cap
+  assert.equal(goOnHardCap(0), 1); // non-positive guarded → at least 1 (never 0)
+  assert.ok(goOnHardCap(1000) === 200); // never above 200 regardless
+});
 
 test("buildResumeNote: uses the model's last words + the last tool it was running", () => {
   const note = buildResumeNote([

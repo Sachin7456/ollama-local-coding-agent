@@ -37,6 +37,12 @@ export function buildResumeNote(messages: ChatMessage[]): string {
   return maskSecrets(pending ? `${head} [was running: ${pending}]` : head);
 }
 
+/** The turn ceiling for /GoOn "complete" (keep going until done): 10× the budget, but never above 200 — so even a
+ *  stuck model that never finishes still taps out and saves a note instead of looping forever. */
+export function goOnHardCap(maxTurns: number): number {
+  return Math.min(200, Math.max(maxTurns * 10, maxTurns > 0 ? maxTurns : 1));
+}
+
 /** The preface injected into the first user message after resuming a tapped-out session (once, then cleared). */
 export function resumePreface(note: string): string {
   return `[Resuming a task that hit the turn limit last time. Where you left off — ${note}. Continue from there; do NOT restart work already done.]`;

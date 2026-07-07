@@ -245,9 +245,10 @@ npm start
 
 > With `npm start` the flags go **after `--`**, e.g. `npm start -- --model deepseek-reasoner "task"`.
 
-> **If a task hits the step limit** it saves a short "where I was" note and prints how to continue. Just reopen the
-> chat (rerun or `--resume <id>` / `/resume`) and it picks up where it left off instead of restarting — raise the limit
-> with `/max-turns N` if it keeps running long.
+> **If a task hits the step limit** it saves a short "where I was" note and prints how to continue. Press on right
+> away with **`/GoOn`** (a popup: keep going *once* more, or *until done*, or *stop*), or reopen the chat later (rerun
+> or `--resume <id>` / `/resume`) and it picks up where it left off instead of restarting — raise the limit with
+> `/max-turns N` if it keeps running long.
 
 You'll see a few lines like these:
 ```

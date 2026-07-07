@@ -21,7 +21,7 @@ import { interruptAction, shellGuidance, parseAskReply, parseTrustReply, runLine
 import { Semaphore } from "../orchestration/gate.ts";
 import { runOrchestrator } from "../orchestration/orchestrator.ts";
 import { Session, listSessions, validateAndRecoverCwd, setSessionTitle, setSessionResume, sessionTitle, harnessDir, deleteSession, pruneEmptySessions } from "../state/session.ts";
-import { buildResumeNote, resumePreface } from "../state/resumeNote.ts";
+import { buildResumeNote, resumePreface, goOnHardCap } from "../state/resumeNote.ts";
 import { runSelect } from "../ui/runSelect.ts";
 import { rememberTool, recallTool, buildMemoryBlock } from "../state/memory.ts";
 import { performStartupMigrations } from "../state/migration.ts";
@@ -204,6 +204,8 @@ async function main(): Promise<void> {
   // Seeded when a tapped-out session is resumed: injected ONCE into the next task message so the model continues
   // instead of restarting, then cleared. Null the rest of the time (a fresh task gets no preface).
   let pendingResumePreface: string | null = null;
+  // The last task's stop reason — /GoOn only offers to continue right after a tap-out (max_turns / loop / breaker).
+  let lastStopReason: string | null = null;
   // Persist the chosen model as the default so the next launch starts on it (best-effort — never blocks). A one-off
   // `--model X` on the command line does NOT persist (explicit override); only an in-session /model switch does.
   const rememberDefaultModel = (tag: string): void => {
@@ -265,6 +267,7 @@ async function main(): Promise<void> {
   const seedResumeNote = (sess: Session): void => {
     // AUTHORITATIVE set-or-clear: switching to a session with no tap-out note must also CLEAR any stale armed preface
     // from a previous session (else A's "continue where you left off" leaks into unrelated B's first task).
+    lastStopReason = null; // a just-opened session hasn't tapped out THIS run → /GoOn must not offer to continue it
     const r = sess.meta.resume;
     pendingResumePreface = r?.note ? resumePreface(r.note) : null;
     // The on-disk note is cleared only when the preface is actually CONSUMED (in runTask) — so a resume where the user
@@ -1194,6 +1197,7 @@ async function main(): Promise<void> {
       flushToolRun(); // turn ended with tools but no streamed answer (rare) → emit the pending summary now
       lastReasoningTokens = reasoningTokens(thinkFilter.reasoningChars);
       history = res.messages; // carry the conversation forward (and it's persisted)
+      lastStopReason = res.stopReason; // /GoOn checks this to offer a continuation after a tap-out
       for (let i = history.length - 1; i >= 0; i--) {
         const msg = history[i];
         if (msg.role === "assistant" && typeof msg.content === "string" && msg.content.trim()) {
@@ -1228,7 +1232,7 @@ async function main(): Promise<void> {
         setSessionResume(session.id, note, res.stopReason);
         session.meta.resume = { note, stop: res.stopReason };
         const hint = res.stopReason === "max_turns"
-          ? "↩ progress saved — rerun or /resume to continue where it left off; /max-turns N raises the limit"
+          ? "↩ progress saved — /GoOn to keep going now, /max-turns N to raise the limit, or /resume it later"
           : "↩ progress saved — rerun or /resume this chat to continue where it left off";
         if (footer && !footerFrozen) footer.commit("\n" + theme.dim(`  ${hint}`));
         else console.log(theme.dim(`  ${hint}`));
@@ -1330,6 +1334,7 @@ async function main(): Promise<void> {
           session = Session.create({ model: activeModel, cwd: ctx.cwd });
           history = [];
           pendingResumePreface = null; // a fresh session must not inherit a stale "continue where you left off" preface
+          lastStopReason = null; // nor a stale tap-out state that would make /GoOn offer to continue the old task
           console.log(`started new session ${session.id}`);
           return true;
         }
@@ -1524,6 +1529,36 @@ async function main(): Promise<void> {
             maxTurns = n;
             console.log(theme.ok(`max turns per task -> ${maxTurns}`));
           } else console.log(`(need a positive number, e.g. /max-turns 50)`);
+          return true;
+        }
+        case "goon": {
+          // Only offered right after a tap-out — /GoOn is "keep going" on the task that hit the limit.
+          const tappedOut = lastStopReason === "max_turns" || lastStopReason === "loop" || lastStopReason === "circuit_breaker";
+          if (!tappedOut || history.length === 0) {
+            console.log(theme.dim("nothing to continue — /GoOn keeps going after a task hits the turn limit"));
+            return true;
+          }
+          const HARD_CAP = goOnHardCap(maxTurns); // a stuck 'complete' run still taps out here (≤200)
+          let choice: string | null;
+          if (richInput && keySource && screenImpl) {
+            const items = [
+              { label: `Once — run up to ${maxTurns} more turns`, value: "once" },
+              { label: `Complete — keep going until it's done (caps at ${HARD_CAP} turns)`, value: "complete" },
+              { label: "Stop — leave it (progress is saved)", value: "stop" },
+            ];
+            choice = await runSelect({ keys: keySource, screen: screenImpl, theme }, items, "Continue the task?", { filterable: false });
+          } else {
+            const r = (await ask("Continue?  [1=once · 2=complete · 3=stop]  ")).trim();
+            choice = r === "1" ? "once" : r === "2" ? "complete" : "stop";
+          }
+          if (choice !== "once" && choice !== "complete") return true; // stop / cancel → nothing (note already saved)
+          const savedBudget = maxTurns;
+          if (choice === "complete") maxTurns = HARD_CAP; // raise for THIS continuation; the hard cap still taps out
+          try {
+            await runTask("Continue the task from where you left off — do not restart work already done; finish the remaining steps.");
+          } finally {
+            maxTurns = savedBudget;
+          }
           return true;
         }
         case "compact": {
