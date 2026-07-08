@@ -34,6 +34,19 @@ export class ScrollTail {
     return this.chunks.join("");
   }
 
+  /** A checkpoint (current chunk count) to `truncate` back to later — e.g. to drop a command's ephemeral output. */
+  mark(): number {
+    return this.chunks.length;
+  }
+
+  /** Drop chunks recorded after `mark` (clamped; a no-op if eviction has already moved past it). Lets ephemeral
+   *  command output be removed from the replay ring so a reset+replay re-flows the screen without it. */
+  truncate(mark: number): void {
+    if (mark < 0 || mark >= this.chunks.length) return;
+    while (this.chunks.length > mark) this.lineCount -= countLines(this.chunks.pop() as string);
+    if (this.lineCount < 0) this.lineCount = 0;
+  }
+
   /** Forget everything (e.g. /clear — a later reset should NOT resurrect cleared content). */
   reset(): void {
     this.chunks = [];

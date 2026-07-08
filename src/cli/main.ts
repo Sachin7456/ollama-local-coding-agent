@@ -490,11 +490,23 @@ async function main(): Promise<void> {
   // default is free until you truly produce that many lines (and the flood that used to fill it is fixed separately).
   const scrollbackLines = Math.max(500, Number(process.env.QWEN_HARNESS_SCROLLBACK) || 1_500_000);
   const scrollTail = new ScrollTail(scrollbackLines);
+  // A slash-command's echo + output is EPHEMERAL: it shows, then the next action (a chat or another command) wipes it
+  // so the transcript stays about the conversation. This marks the scrollTail position before a command's line; the
+  // next submit truncates back to it and re-flows the screen (RESET + replay) without the command interaction. Pinned
+  // mode only (the plain REPL has no ring to re-flow). Null = nothing pending.
+  let ephemeralMark: number | null = null;
+  // Slash-commands whose handler runs a real model turn (via runTask): their transcript is durable conversation, so
+  // they are EXEMPT from the ephemeral self-erase (keep the `case` list in processInput and this set in sync).
+  const RUNS_A_TURN = new Set(["goon", "editor"]);
+  // The ONE gate for the whole replay-ring machinery: the ring is only filled (and therefore only safe to replay)
+  // when we're pinned, on a real TTY, and NOT emitting JSON. The self-erase arms off the SAME flag — arming it when
+  // the ring is empty (e.g. `--json` at an interactive TTY) would make a later replay blank the screen.
+  const ephemeralUi = pinned && stdout.isTTY && !args.json;
   // In pinned mode the ring must mirror EVERYTHING on screen — a resize replay or a selection-row restore that
   // misses lines would repaint the screen with the wrong text. Streamed turn output flows through the pinned
   // footer's commit hook; everything else (banner, /command output, errors, bookends) goes through console.log,
   // so tap it here. Non-interactive paths (JSON / piped) are left untouched.
-  if (pinned && stdout.isTTY && !args.json) {
+  if (ephemeralUi) {
     const origLog = console.log.bind(console);
     console.log = (...parts: unknown[]): void => {
       scrollTail.record(parts.map((p) => (typeof p === "string" ? p : String(p))).join(" "));
@@ -1461,6 +1473,7 @@ async function main(): Promise<void> {
         case "clear": {
           if (stdout.isTTY) process.stdout.write(RESET); // viewport + scrollback — a real clear, not a scroll
           scrollTail.reset(); // a later resize replay must NOT resurrect cleared content
+          ephemeralMark = null; // the ring is gone — no pending ephemeral tail to erase (avoids a redundant reset next)
           return true;
         }
         case "keys": {
@@ -1868,10 +1881,29 @@ async function main(): Promise<void> {
         cancelStreak = 0;
         input = outcome.text.trim();
         if (input) {
+          // Self-erasing command output. Order matters: (1) drop the PREVIOUS command's ephemeral tail (echo + output)
+          // from the ring; (2) record THIS action's `❯` echo; (3) only THEN re-flow — so the reset+replay repaints the
+          // truncated transcript WITH the new prompt line (the composer already printed it, but our RESET wipes that,
+          // so the replay must carry it or the user's own message vanishes above the answer).
+          let didErase = false;
+          if (ephemeralMark !== null) {
+            scrollTail.truncate(ephemeralMark); // remove the prior command's echo + output
+            ephemeralMark = null;
+            didErase = true;
+          }
           lastFollowUps = []; // this ask consumes the suggestions; the next turn regenerates them
           richHistory = [input, ...richHistory.filter((h) => h !== input)].slice(0, 1000);
           saveHistory(richHistory); // rich mode bypasses readline's own history event
-          scrollTail.record(theme.accent("❯ ") + maskSecrets(input)); // `❯` echo for resize replays — tokens masked
+          const markBeforeEcho = scrollTail.mark(); // position of THIS echo (after any truncate above)
+          scrollTail.record(theme.accent("❯ ") + maskSecrets(input)); // record BEFORE the replay so the reflow re-prints it
+          if (didErase && stdout.isTTY) stdout.write(RESET + scrollTail.replay()); // reflow: truncated ring + the new echo
+          // Arm the self-erase for THIS input only where the ring is actually filled (same gate as the console.log tap;
+          // a replay on an empty ring would blank the screen) and NOT for durable-turn commands (/GoOn, /editor →
+          // runTask): their output is real conversation, not transient status.
+          if (ephemeralUi && isCommandLine(input, true)) {
+            const spec = resolveCommand(input);
+            if (!(spec && RUNS_A_TURN.has(spec.name))) ephemeralMark = markBeforeEcho;
+          }
         }
       } else {
         console.log("\n" + status);
