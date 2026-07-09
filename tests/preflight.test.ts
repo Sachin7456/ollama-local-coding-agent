@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { preflight, formatPreflight, checkMemoryHeadroom } from "../src/cli/preflight.ts";
+import { preflight, remotePreflight, formatPreflight, checkMemoryHeadroom } from "../src/cli/preflight.ts";
 
 const GB = 1_000_000_000;
 test("A2: checkMemoryHeadroom warns only when models likely won't fit", () => {
@@ -107,4 +107,98 @@ test("optionalModels: declared-but-not-installed becomes a NON-FATAL warning", a
   assert.deepEqual(r.problems, []);
   assert.match(r.warnings.join("\n"), /deepseek-coder:6\.7b/);
   assert.doesNotMatch(r.warnings.join("\n"), /qwen2\.5-coder:7b/); // required+installed isn't warned
+});
+
+// ---- remotePreflight: the /v1 (compat) startup check for remote-only users ----
+const KEY_ENV = "QH_TEST_COMPAT_KEY";
+function rtarget(overrides: Record<string, unknown> = {}) {
+  return { tag: "cloud:model", name: "cloud/model", baseUrl: "https://api.example.com/v1", ...overrides } as {
+    tag: string; name: string; baseUrl: string; apiKeyEnv?: string;
+  };
+}
+const httpErr = (status: number) => async () => { throw Object.assign(new Error(`HTTP ${status}`), { status }); };
+
+test("remotePreflight: reachable + model present → ok, no problems/warnings", async () => {
+  const r = await remotePreflight([rtarget()], async () => ["cloud/model", "other/model"], 1000);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.problems, []);
+  assert.deepEqual(r.warnings, []);
+});
+
+test("remotePreflight: reachable but model not listed → ok with a SOFT warning (don't block)", async () => {
+  const r = await remotePreflight([rtarget()], async () => ["something/else"], 1000);
+  assert.equal(r.ok, true);
+  assert.match(r.warnings.join("\n"), /isn't in .*model list/);
+});
+
+test("remotePreflight: an EMPTY list is not 'not found' (a provider may not advertise models)", async () => {
+  const r = await remotePreflight([rtarget()], async () => [], 1000);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.warnings, []);
+});
+
+test("remotePreflight: a missing API key is a HARD failure, checked BEFORE any probe", async () => {
+  delete process.env[KEY_ENV];
+  let probed = false;
+  const r = await remotePreflight([rtarget({ apiKeyEnv: KEY_ENV })], async () => { probed = true; return []; }, 1000);
+  assert.equal(r.ok, false);
+  assert.match(r.problems.join("\n"), /Missing API key/);
+  assert.match(r.problems.join("\n"), new RegExp(KEY_ENV));
+  assert.equal(probed, false, "no point probing an endpoint without its key");
+});
+
+test("remotePreflight: a present API key lets the probe actually run", async () => {
+  process.env[KEY_ENV] = "sk-test";
+  let probed = false;
+  try {
+    const r = await remotePreflight([rtarget({ apiKeyEnv: KEY_ENV })], async () => { probed = true; return ["cloud/model"]; }, 1000);
+    assert.equal(r.ok, true);
+    assert.equal(probed, true, "with a key present, the endpoint IS probed");
+  } finally {
+    delete process.env[KEY_ENV];
+  }
+});
+
+test("remotePreflight: a 429 (rate-limit) is a SOFT warning — endpoint reachable, don't block", async () => {
+  const r = await remotePreflight([rtarget()], httpErr(429), 1000);
+  assert.equal(r.ok, true); // reachable → soft, so a rate-limited provider doesn't wrongly block startup
+  assert.match(r.warnings.join("\n"), /Couldn't list models.*429/);
+});
+
+test("remotePreflight: mixed targets — a bad one blocks while a good one still probes (accumulates across the list)", async () => {
+  delete process.env[KEY_ENV];
+  let goodProbed = false;
+  const targets = [rtarget({ tag: "bad:model", name: "bad/model", apiKeyEnv: KEY_ENV }), rtarget()];
+  const r = await remotePreflight(targets, async (t) => { if (t.tag !== "bad:model") goodProbed = true; return ["cloud/model"]; }, 1000);
+  assert.equal(r.ok, false); // the missing-key target makes the whole check fail
+  assert.match(r.problems.join("\n"), /Missing API key/);
+  assert.equal(goodProbed, true, "the loop continues past the bad target and still probes the good one");
+});
+
+test("remotePreflight: a 401/403 is a HARD auth failure", async () => {
+  const r = await remotePreflight([rtarget()], httpErr(403), 1000);
+  assert.equal(r.ok, false);
+  assert.match(r.problems.join("\n"), /Authentication failed.*403/);
+});
+
+test("remotePreflight: a non-auth HTTP status (404 no /models) is a SOFT warning — endpoint reachable", async () => {
+  const r = await remotePreflight([rtarget()], httpErr(404), 1000);
+  assert.equal(r.ok, true);
+  assert.match(r.warnings.join("\n"), /Couldn't list models.*404/);
+});
+
+test("remotePreflight: a network error (no status) is a HARD 'not reachable' failure", async () => {
+  const r = await remotePreflight([rtarget()], async () => { throw new Error("ECONNREFUSED"); }, 1000);
+  assert.equal(r.ok, false);
+  assert.match(r.problems.join("\n"), /not reachable/);
+});
+
+test("remotePreflight: a probe TIMEOUT (no .status) is a HARD 'not reachable' failure (unresponsive = block)", async () => {
+  // AbortSignal.timeout surfaces a TimeoutError with NO .status → the no-status branch → hard block (by design:
+  // a truly unresponsive endpoint should block; the slow-serverless collateral is accepted, DEFERRED 52).
+  const r = await remotePreflight([rtarget()], async () => {
+    throw Object.assign(new Error("The operation timed out"), { name: "TimeoutError" });
+  }, 1000);
+  assert.equal(r.ok, false);
+  assert.match(r.problems.join("\n"), /not reachable/);
 });

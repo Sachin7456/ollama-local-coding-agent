@@ -136,3 +136,62 @@ export function formatPreflight(result: PreflightResult): string {
     "\n"
   );
 }
+
+/** A remote (`/v1` compat) model to validate at startup. */
+export interface RemoteTarget {
+  tag: string; // the model tag (used to build the probe client)
+  name: string; // the wire model name to look for in the provider's catalog
+  baseUrl: string; // the compat endpoint (ends in /v1)
+  apiKeyEnv?: string; // env var holding the API key (its NAME, not the key)
+}
+
+/**
+ * Startup check for REMOTE (`/v1` compat) models — the analogue of `preflight()` for providers instead of local
+ * Ollama. A remote-only user (no Ollama) otherwise gets NO validation. `listModelsFor` is injected (main.ts passes a
+ * real `clientFor(tag).listModels`) so this stays unit-testable with a fake — no network, no import of the client here.
+ *
+ * Hard failures (BLOCK start): a missing API key, an auth rejection (401/403), or an unreachable endpoint.
+ * Soft failures (WARN, start proceeds): the model isn't in the provider's list, or the provider doesn't support listing
+ * (any other HTTP status — the endpoint answered, so it's reachable, and the model is tried at call time).
+ */
+export async function remotePreflight(
+  targets: RemoteTarget[],
+  listModelsFor: (target: RemoteTarget, signal?: AbortSignal) => Promise<string[]>,
+  timeoutMs: number = 5000,
+): Promise<PreflightResult> {
+  const problems: string[] = [];
+  const warnings: string[] = [];
+  for (const t of targets) {
+    if (t.apiKeyEnv && !process.env[t.apiKeyEnv]) {
+      problems.push(
+        `Missing API key for ${t.baseUrl}.\n` + `  • Set ${t.apiKeyEnv} in your .env (see .env.example).`,
+      );
+      continue; // no point probing a compat endpoint without its key
+    }
+    try {
+      const ids = await listModelsFor(t, AbortSignal.timeout(timeoutMs));
+      if (Array.isArray(ids) && ids.length > 0 && !ids.includes(t.name)) {
+        warnings.push(
+          `Model "${t.name}" isn't in ${t.baseUrl}'s model list — the provider may not advertise it; it will be tried at call time.`,
+        );
+      }
+    } catch (err) {
+      const status = (err as { status?: number } | null)?.status;
+      if (status === 401 || status === 403) {
+        problems.push(
+          `Authentication failed for ${t.baseUrl} (HTTP ${status}).\n` +
+            `  • Check ${t.apiKeyEnv ?? "your API key"} in your .env.`,
+        );
+      } else if (typeof status === "number") {
+        warnings.push(
+          `Couldn't list models at ${t.baseUrl} (HTTP ${status}) — the endpoint is reachable; the model will be tried at call time.`,
+        );
+      } else {
+        problems.push(
+          `${t.baseUrl} is not reachable.\n` + `  • Check the baseUrl and your network connection.`,
+        );
+      }
+    }
+  }
+  return { ok: problems.length === 0, problems, warnings };
+}

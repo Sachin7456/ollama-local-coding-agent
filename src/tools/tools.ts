@@ -695,7 +695,7 @@ export const multiEditTool: Tool = {
 
 const SHELL_OUTPUT_CAP = 30000;
 
-interface ExecResult {
+export interface ExecResult {
   stdout: string;
   stderr: string;
   code: number;
@@ -724,8 +724,8 @@ export function sandboxPrefix(): string[] {
   return s ? s.split(/\s+/) : [];
 }
 
-function runShell(command: string, cwd: string, timeoutMs: number): Promise<ExecResult> {
-  const opts = { cwd, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, windowsHide: true };
+export function runShell(command: string, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<ExecResult> {
+  const opts = { cwd, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, windowsHide: true, signal };
   const box = sandboxPrefix();
   return new Promise((resolve) => {
     if (box.length) {
@@ -762,12 +762,15 @@ function runPowerShell(command: string, cwd: string, timeoutMs: number): Promise
   });
 }
 
-function formatShellOutput(r: ExecResult, timeoutMs: number): string {
+export function formatShellOutput(r: ExecResult, timeoutMs: number, keep: "head" | "tail" = "head"): string {
   let out = r.stdout;
   if (r.stderr.trim()) out += `${out ? "\n" : ""}[stderr]\n${r.stderr}`;
   out = out.trim();
   if (out.length > SHELL_OUTPUT_CAP) {
-    out = out.slice(0, SHELL_OUTPUT_CAP) + `\n... (output truncated at ${SHELL_OUTPUT_CAP} chars)`;
+    // keep="tail": test/build runners print the failure summary at the END, so a verify feed-back wants the tail.
+    out = keep === "tail"
+      ? `... (earlier output truncated; last ${SHELL_OUTPUT_CAP} chars)\n` + out.slice(-SHELL_OUTPUT_CAP)
+      : out.slice(0, SHELL_OUTPUT_CAP) + `\n... (output truncated at ${SHELL_OUTPUT_CAP} chars)`;
   }
   const head = r.timedOut ? `timed out after ${timeoutMs}ms; ` : "";
   return `${head}exit code: ${r.code}\n${out || "(no output)"}`;

@@ -11,12 +11,14 @@ import "../cli/loadEnv.ts"; // MUST be first: load .env into process.env before 
 import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { clientFor } from "../model/clientFactory.ts";
-import { createFullRegistry, powershellTool, ReadState, type ToolContext } from "../tools/tools.ts";
+import { CompatClient } from "../model/compatClient.ts";
+import { createFullRegistry, powershellTool, ReadState, runShell as runShellCapture, type ToolContext } from "../tools/tools.ts";
 import { createDefaultPermissions, isPermissionMode, PERMISSION_MODES, type PermissionMode } from "../permissions/permissions.ts";
 import { loadPermissionRules, rememberAllowRule } from "../permissions/permissionsStore.ts";
 import { runAgent, type AgentEvent, type AskInfo } from "../agent/agent.ts";
+import { formatVerifyFailure, verifyOutcome, VERIFY_MAX_ATTEMPTS, VERIFY_TIMEOUT_MS } from "../agent/verify.ts";
 import { resolveModel, resolveModelTag, resolveWorkerModelTag, resolveRouting, fileRegistryModels, getModels, OLLAMA_BASE_URL } from "../model/config.ts";
-import { preflight, formatPreflight, checkMemoryHeadroom } from "../cli/preflight.ts";
+import { preflight, remotePreflight, formatPreflight, checkMemoryHeadroom } from "../cli/preflight.ts";
 import { interruptAction, shellGuidance, parseAskReply, parseTrustReply, runLines, isCommandLine } from "../cli/repl.ts";
 import { Semaphore } from "../orchestration/gate.ts";
 import { runOrchestrator } from "../orchestration/orchestrator.ts";
@@ -106,6 +108,7 @@ interface CliArgs {
   listSessions: boolean;
   maxTurns?: number;
   json: boolean; // --json / --output-format json: emit one JSON event per line (clean for scripts/piping)
+  verify?: string; // --verify "<cmd>": run this check after each completed task; on failure the agent fixes it (M15)
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -117,6 +120,7 @@ function parseArgs(argv: string[]): CliArgs {
   let listSessions = false;
   let maxTurns: number | undefined;
   let json = false;
+  let verify: string | undefined;
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -136,6 +140,7 @@ function parseArgs(argv: string[]): CliArgs {
       if (Number.isFinite(n) && n > 0) maxTurns = Math.trunc(n);
     } else if (a === "--resume" || a === "-r") resume = argv[++i];
     else if (a === "--list-sessions") listSessions = true;
+    else if (a === "--verify") verify = argv[++i];
     else if (a === "--json") json = true;
     else if (a === "--output-format") {
       const f = argv[++i];
@@ -145,11 +150,11 @@ function parseArgs(argv: string[]): CliArgs {
         process.exit(1);
       }
     } else if (a.startsWith("-") && a !== "-" && !/^-\d/.test(a)) {
-      console.error(`⛔ unknown flag "${a}". Valid: --model, --worker, --mode, --multi, --max-turns, --resume, --list-sessions, --json, --output-format`);
+      console.error(`⛔ unknown flag "${a}". Valid: --model, --worker, --mode, --multi, --max-turns, --resume, --list-sessions, --verify, --json, --output-format`);
       process.exit(1);
     } else rest.push(a);
   }
-  return { model, worker, task: rest.join(" ").trim() || undefined, mode, multi, resume, listSessions, maxTurns, json };
+  return { model, worker, task: rest.join(" ").trim() || undefined, mode, multi, resume, listSessions, maxTurns, json, verify };
 }
 
 // Event rendering now lives in ui/render.ts (themed, width-aware, markdown/diff); main.ts builds onEvent closures
@@ -202,6 +207,9 @@ async function main(): Promise<void> {
   // changes it live, and /GoOn (later) raises it to continue. Big builds that tapped out just need a higher number.
   let maxTurns = args.maxTurns ?? (Math.trunc(Number(process.env.QWEN_HARNESS_MAX_TURNS)) || 25);
   if (!(maxTurns > 0)) maxTurns = 25;
+  // M15 verify gate: a shell check run after each completed task; empty = off. Mutable — `/verify <cmd>` sets it live.
+  let verifyCmd = args.verify?.trim() || undefined;
+  let lastVerifyFailed = false; // verify gave up (still failing) on the last completed task → one-shot exits non-zero (CI gate)
   // Seeded when a tapped-out session is resumed: injected ONCE into the next task message so the model continues
   // instead of restarting, then cleared. Null the rest of the time (a fresh task gets no preface).
   let pendingResumePreface: string | null = null;
@@ -256,6 +264,33 @@ async function main(): Promise<void> {
       process.exit(1);
     }
     for (const w of pf.warnings) console.warn(`⚠️  ${w}`);
+  }
+  // Remote (/v1 compat) required models get their OWN startup check — a remote-only user (no Ollama) otherwise gets
+  // zero validation. Hard-fail (block) on a missing key / auth reject / unreachable endpoint; soft-warn on a
+  // model-not-listed. Reuses each model's client (clientFor) so the probe is exactly the real call path.
+  const requiredCompat = requiredModels.filter((t) => !isOllamaTag(t));
+  if (requiredCompat.length > 0) {
+    const targets: Array<{ tag: string; name: string; baseUrl: string; apiKeyEnv?: string }> = [];
+    const configProblems: string[] = [];
+    for (const t of requiredCompat) {
+      try {
+        const r = resolveRouting(t); // a bad `connection` name throws HERE — surface it as a clean config error, not a crash
+        targets.push({ tag: t, name: resolveModel(t).name, baseUrl: r.baseUrl, apiKeyEnv: r.apiKeyEnv });
+      } catch (e) {
+        configProblems.push(`Model "${t}" has an invalid provider/connection setting.\n  • ${(e as Error).message}`);
+      }
+    }
+    // Probe with a NON-retrying client: a startup 429/5xx should surface immediately (→ soft "reachable, unverified"),
+    // not be retried until the 5s budget expires and then look like an unreachable endpoint (a false hard-block).
+    const rpf = await remotePreflight(targets, (target, signal) =>
+      new CompatClient(target.baseUrl, target.apiKeyEnv, { retry: { maxRetries: 0 } }).listModels(signal),
+    );
+    const problems = [...configProblems, ...rpf.problems];
+    if (problems.length > 0) {
+      console.error(formatPreflight({ ok: false, problems, warnings: rpf.warnings }));
+      process.exit(1);
+    }
+    for (const w of rpf.warnings) console.warn(`⚠️  ${w}`);
   }
   // A9: warn (don't block) if the LOCAL model(s) likely won't fit — single AND multi. Only Ollama-routed models
   // load locally; remote /v1 (compat) models run on the provider, so exclude them (no spurious warning on a remote run).
@@ -672,18 +707,21 @@ async function main(): Promise<void> {
   // the message AND commits a permanent "» queued:" line into the transcript (visible proof it registered).
   if (queueEnabled && keySource) {
     keySource.onKey((k) => {
-      if (!turnActive || askPending) return;
-      if ((k.ctrl && k.name === "c") || k.name === "escape") {
-        if (activeAbort && !activeAbort.signal.aborted) {
-          lastCancelAt = Date.now();
-          lastTurnCancelled = true; // suppress next-step suggestion generation for this aborted turn
-          activeAbort.abort();
-          if (activeFooter) activeFooter.commit("(request cancelled)");
-          else console.log("\n(request cancelled)");
-          stopTurnFooter?.(); // freeze + erase the footer NOW so no "working…" frame lingers after the cancel
-        }
+      const wantsCancel = (k.ctrl && k.name === "c") || k.name === "escape";
+      // Cancel BEFORE the turnActive guard: the post-turn verify check (M15) runs with turnActive already false but an
+      // active abort set, and on a POSIX TTY Ctrl+C arrives here as a raw 0x03 byte (no process SIGINT). Abort whatever
+      // abortable work is running — a turn OR a verify check — so a long `--verify` command is cancelable everywhere.
+      if (wantsCancel && activeAbort && !activeAbort.signal.aborted) {
+        lastCancelAt = Date.now();
+        lastTurnCancelled = true; // suppress next-step suggestion generation for this aborted work
+        activeAbort.abort();
+        if (activeFooter) activeFooter.commit("(request cancelled)");
+        else console.log("\n(request cancelled)");
+        stopTurnFooter?.(); // freeze + erase the footer NOW so no "working…" frame lingers after the cancel
         return;
       }
+      if (!turnActive || askPending) return;
+      if (wantsCancel) return; // a cancel key with no abortable work → nothing to queue
       if (k.name === "return" || k.name === "enter") {
         const t = qLive.trim();
         qLive = "";
@@ -769,7 +807,7 @@ async function main(): Promise<void> {
     }
   }
 
-  async function runTask(text: string): Promise<void> {
+  async function runTask(text: string, isVerifyContinuation = false): Promise<void> {
     const client = clientFor(activeModel); // resolve per task so a `/model` switch (even cloud<->local) picks the right client
     // Checkpoints: every file mutation this task makes snapshots its pre-write state, anchored to this ask (/rewind).
     // maskSecrets: labels/titles surface in the composer rule, /sessions, /rewind pickers AND persist to disk —
@@ -1295,18 +1333,65 @@ async function main(): Promise<void> {
       activeClearSpin = null;
       activeAbort = null;
     }
+
+    // M15 verify gate: after a COMPLETED task, run the deterministic check; on a non-zero exit feed its output back as
+    // a new user turn so the agent fixes the cause, bounded to VERIFY_MAX_ATTEMPTS continuations. Skipped for a tapped
+    // -out/aborted run (incomplete work — the /GoOn flow owns that) and for the fix-passes themselves (the flag) so it
+    // can't recurse. The footer is already cleared here (finally ran), so plain lines are correct.
+    if (verifyCmd && !isVerifyContinuation && lastStopReason === "completed") {
+      const cmd = verifyCmd;
+      const showVerify = !args.json && !quiet();
+      lastVerifyFailed = false;
+      let continuationsSpent = 0;
+      for (;;) {
+        if (showVerify) console.log(theme.dim(`  verify: ${cmd}`));
+        // Tie the check to activeAbort so Ctrl+C cancels the CHECK (kills the child) instead of quitting the whole app.
+        const verifyAbort = new AbortController();
+        activeAbort = verifyAbort;
+        let r;
+        try {
+          r = await runShellCapture(cmd, ctx.cwd, VERIFY_TIMEOUT_MS, verifyAbort.signal);
+        } finally {
+          activeAbort = null;
+        }
+        if (verifyAbort.signal.aborted) { // user Ctrl+C'd the check → stop, don't force a fix
+          if (showVerify) console.log(theme.dim("  verify canceled"));
+          break;
+        }
+        const outcome = verifyOutcome(r.code, continuationsSpent);
+        if (outcome === "pass") {
+          if (showVerify) console.log(theme.ok("  ✓ verify passed"));
+          else if (args.json) console.log(JSON.stringify({ type: "verify", ok: true, command: cmd }));
+          break;
+        }
+        if (outcome === "giveup") {
+          lastVerifyFailed = true; // one-shot exits non-zero so a scripted/CI gate actually fails
+          if (showVerify) {
+            console.log(theme.warn(`  ✗ verify failed (exit ${r.code})`));
+            console.log(theme.error(`  giving up after ${VERIFY_MAX_ATTEMPTS} fix attempts — leaving it for you`));
+          } else if (args.json) console.log(JSON.stringify({ type: "verify", ok: false, exitCode: r.code, command: cmd }));
+          break;
+        }
+        if (showVerify) console.log(theme.warn(`  ✗ verify failed (exit ${r.code}) — fix attempt ${continuationsSpent + 1}/${VERIFY_MAX_ATTEMPTS}`));
+        continuationsSpent++;
+        await runTask(formatVerifyFailure(cmd, r, VERIFY_TIMEOUT_MS), true);
+        if (lastStopReason !== "completed") break; // the fix aborted / tapped out → stop verifying (its resume state stands)
+      }
+    }
   }
 
   // One-shot mode.
   if (args.task) {
     await runTask(args.task);
-    console.log(`\n(session ${session.id} — resume: npm start -- --resume ${session.id})`);
+    if (!args.json) console.log(`\n(session ${session.id} — resume: npm start -- --resume ${session.id})`); // human hint; keep the --json stream pure JSONL
     // Release raw mode held by the session-long queue holder and force a clean exit — in rich mode stdin stays raw
     // + resumed (NodeKeySource never pauses it), so returning from main() alone would HANG the process (field-caught
     // after a --multi one-shot). Mirrors the interactive path's exit.
+    const exitCode = lastVerifyFailed ? 1 : 0; // a persistently-failing --verify makes the one-shot fail (CI gate)
     keySource?.stopAll();
     rl?.close();
-    if (richInput) process.exit(0);
+    if (richInput) process.exit(exitCode);
+    process.exitCode = exitCode;
     return;
   }
 
@@ -1566,6 +1651,21 @@ async function main(): Promise<void> {
             maxTurns = n;
             console.log(theme.ok(`max turns per task -> ${maxTurns}`));
           } else console.log(`(need a positive number, e.g. /max-turns 50)`);
+          return true;
+        }
+        case "verify": {
+          const v = input.trim().replace(/^\S+\s*/, "").trim(); // raw remainder — keep internal whitespace (a shell cmd)
+          if (!v) {
+            if (verifyCmd) {
+              verifyCmd = undefined;
+              console.log(theme.ok("verify check cleared"));
+            } else {
+              console.log(theme.dim('no verify check set — use /verify <command> (e.g. /verify npm test) to run it after each task'));
+            }
+          } else {
+            verifyCmd = v;
+            console.log(theme.ok(`verify check set -> ${verifyCmd}`));
+          }
           return true;
         }
         case "goon": {

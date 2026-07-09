@@ -154,7 +154,10 @@ HARNESS_MODEL=deepseek-coder:6.7b
 
 **Step D — start as usual:** `npm start`. The banner now shows your model. (You can also switch
 models any time in chat with `/model <tag>`.) If a tag is mistyped or not pulled, the first-start
-check tells you exactly what's missing.
+check tells you exactly what's missing. For a **remote `/v1` model** the same check confirms the
+endpoint is reachable and your API key is set — so a remote-only setup (no local Ollama) fails fast
+with a clear message (e.g. "Missing API key: set `<VAR>` in .env") instead of a cryptic error on your
+first message. (A model the provider doesn't list is only a warning — it's still tried.)
 
 > **Where these live & what happens if they're missing:** `models.json` and `.env` sit in the
 > **project folder** (next to `package.json`). If they're absent, the tool simply uses its built-in
@@ -241,6 +244,7 @@ npm start
 | `.\qwen.cmd --list-sessions` | list your saved sessions |
 | `.\qwen.cmd --mode acceptEdits "task"` | start in a permission mode (default / acceptEdits / plan / bypass) |
 | `.\qwen.cmd --max-turns 40 "task"` | cap how many steps a task may take (or env `QWEN_HARNESS_MAX_TURNS`, or `/max-turns 40` in chat) |
+| `.\qwen.cmd --verify "npm test" "task"` | after the task, run a check; if it fails the agent fixes it and retries (≤3), also `/verify <cmd>` in chat |
 | `.\qwen.cmd "task" --output-format json` | machine-readable output for scripts/pipes (or `--json`) |
 
 > With `npm start` the flags go **after `--`**, e.g. `npm start -- --model deepseek-reasoner "task"`.
