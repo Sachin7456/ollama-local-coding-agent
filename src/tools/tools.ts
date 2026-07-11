@@ -13,7 +13,7 @@ import { realpathSync } from "node:fs";
 import path from "node:path";
 import { computeLineDiff, formatFileDiff } from "../ui/diff.ts";
 import { renderTodos, type Todo, type TodoStatus } from "../ui/todo.ts";
-import { exec, execFile } from "node:child_process";
+import { exec, execFile, spawnSync } from "node:child_process";
 import type { ToolDef } from "../model/ollamaClient.ts";
 
 // Optional pre-mutation hook: called with the ABSOLUTE path just before write_file/edit_file/multi_edit change it.
@@ -722,6 +722,37 @@ function shapeExecResult(err: unknown, stdout: string, stderr: string): ExecResu
 export function sandboxPrefix(): string[] {
   const s = process.env.QWEN_HARNESS_SANDBOX?.trim();
   return s ? s.split(/\s+/) : [];
+}
+
+/**
+ * Validate a QWEN_HARNESS_SANDBOX wrapper at startup by running a trivial command THROUGH it, exactly the way runShell
+ * will (`<wrapper> sh -c "true"`). Returns ok=false + a human `detail` when the wrapper can't run — so a broken/typo'd
+ * wrapper surfaces ONE clear message at startup instead of every later command failing cryptically. `run` is injected
+ * for tests (no real binary needed). NOTE: this proves the wrapper RUNS a command; it does NOT prove it isolates.
+ */
+export const SANDBOX_PROBE_MARK = "__qh_sandbox_ok__"; // the wrapper must echo this back — proves it didn't drop the args
+export function probeSandboxWrapper(prefix: string[], run: typeof spawnSync = spawnSync): { ok: boolean; detail: string } {
+  if (!prefix.length) return { ok: true, detail: "" };
+  // Echo a marker (not bare `true`) so an arg-DROPPING wrapper (runs nothing, exits 0) is caught. 10s timeout covers a
+  // slow first-run (e.g. `docker run` cold start); real commands get a longer budget (bashTool default 30s).
+  const res = run(prefix[0], [...prefix.slice(1), "sh", "-c", `echo ${SANDBOX_PROBE_MARK}`], { timeout: 10000, windowsHide: true, encoding: "utf8" });
+  if (res.error) {
+    // A TIMEOUT means the wrapper is merely SLOW to start, not broken — commands get a longer budget and may work, so
+    // don't cry "broken" (a genuinely hung wrapper is then caught by the per-command timeout). Only a hard spawn
+    // failure (missing binary → ENOENT) is a real break. Match on `code` ONLY — a message-substring match would
+    // false-pass a broken wrapper whose NAME contains "etimedout".
+    if ((res.error as { code?: string }).code === "ETIMEDOUT") return { ok: true, detail: "" };
+    return { ok: false, detail: (res.error as Error).message };
+  }
+  if (res.status !== 0) {
+    const why = res.signal ? `killed by ${res.signal}` : `exit ${res.status}`; // surface the signal, not "exit null"
+    const tail = (res.stderr ?? "").toString().trim().split("\n").pop() ?? "";
+    return { ok: false, detail: `${why}${tail ? ` — ${tail}` : ""}` };
+  }
+  if (!(res.stdout ?? "").toString().includes(SANDBOX_PROBE_MARK)) {
+    return { ok: false, detail: "the wrapper ran but produced no output — it may be dropping the command's arguments" };
+  }
+  return { ok: true, detail: "" };
 }
 
 export function runShell(command: string, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<ExecResult> {

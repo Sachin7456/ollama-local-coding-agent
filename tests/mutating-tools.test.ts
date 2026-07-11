@@ -15,6 +15,8 @@ import {
   resolveInside,
   sandboxPrefix,
   psSandboxPrefix,
+  probeSandboxWrapper,
+  SANDBOX_PROBE_MARK,
   ReadState,
   type ToolContext,
 } from "../src/tools/tools.ts";
@@ -181,6 +183,64 @@ test("sandboxPrefix parses QWEN_HARNESS_SANDBOX — empty by default (Layer 3 co
   assert.deepEqual(psSandboxPrefix("linux"), ["bwrap", "--unshare-net", "--bind", ".", "."]);
   if (saved === undefined) delete process.env.QWEN_HARNESS_SANDBOX;
   else process.env.QWEN_HARNESS_SANDBOX = saved;
+});
+
+test("probeSandboxWrapper: a wrapper that echoes the marker back is ok (and invokes it like runShell)", () => {
+  let sawArgs = null;
+  const run = (cmd, args) => { sawArgs = [cmd, args]; return { status: 0, stdout: SANDBOX_PROBE_MARK + "\n", stderr: "" }; };
+  const r = probeSandboxWrapper(["bwrap", "--unshare-net"], run);
+  assert.deepEqual(r, { ok: true, detail: "" });
+  assert.deepEqual(sawArgs, ["bwrap", ["--unshare-net", "sh", "-c", `echo ${SANDBOX_PROBE_MARK}`]]); // mirrors runShell's `<wrapper> sh -c cmd`
+});
+
+test("probeSandboxWrapper: an arg-DROPPING wrapper (exit 0 but no marker echoed) is NOT ok", () => {
+  const run = () => ({ status: 0, stdout: "", stderr: "" }); // ran but swallowed the command → no marker
+  const r = probeSandboxWrapper(["swallow-args"], run);
+  assert.equal(r.ok, false);
+  assert.match(r.detail, /dropping the command/i);
+});
+
+test("probeSandboxWrapper: a non-zero exit is NOT ok and surfaces the stderr tail", () => {
+  const run = () => ({ status: 1, stdout: "", stderr: "bwrap: setting up uid map: Permission denied\n" });
+  const r = probeSandboxWrapper(["bwrap"], run);
+  assert.equal(r.ok, false);
+  assert.match(r.detail, /exit 1/);
+  assert.match(r.detail, /Permission denied/);
+});
+
+test("probeSandboxWrapper: a signal-killed probe reports the SIGNAL, not 'exit null'", () => {
+  const run = () => ({ status: null, signal: "SIGKILL", stdout: "", stderr: "" });
+  const r = probeSandboxWrapper(["bwrap"], run);
+  assert.equal(r.ok, false);
+  assert.match(r.detail, /SIGKILL/);
+});
+
+test("probeSandboxWrapper: a spawn error (missing binary) is NOT ok and names the reason", () => {
+  const run = () => ({ error: Object.assign(new Error("spawn nope ENOENT"), { code: "ENOENT" }), status: null, stderr: "" });
+  const r = probeSandboxWrapper(["nope"], run);
+  assert.equal(r.ok, false);
+  assert.match(r.detail, /ENOENT/);
+});
+
+test("probeSandboxWrapper: a TIMEOUT (slow wrapper, e.g. docker cold-start) is treated as ok, NOT broken", () => {
+  const run = () => ({ error: Object.assign(new Error("spawnSync bwrap ETIMEDOUT"), { code: "ETIMEDOUT" }), status: null, stderr: "" });
+  const r = probeSandboxWrapper(["bwrap"], run);
+  assert.deepEqual(r, { ok: true, detail: "" }); // slow ≠ broken — commands get a longer budget; don't cry wolf
+});
+
+test("probeSandboxWrapper: a MISSING wrapper whose name contains 'etimedout' is still broken (classify by code, not message)", () => {
+  const run = () => ({ error: Object.assign(new Error("spawn etimedout-wrapper ENOENT"), { code: "ENOENT" }), status: null, stderr: "" });
+  const r = probeSandboxWrapper(["etimedout-wrapper"], run);
+  assert.equal(r.ok, false); // ENOENT, not a timeout — the word "ETIMEDOUT" in the message must NOT trigger a false pass
+  assert.match(r.detail, /ENOENT/);
+});
+
+test("probeSandboxWrapper: an empty prefix is ok WITHOUT probing (nothing to validate)", () => {
+  let called = false;
+  const run = () => { called = true; return { status: 0 }; };
+  const r = probeSandboxWrapper([], run);
+  assert.deepEqual(r, { ok: true, detail: "" });
+  assert.equal(called, false, "no probe when there's no wrapper set");
 });
 
 // ---------------- edit_file whitespace-tolerant fallback ----------------

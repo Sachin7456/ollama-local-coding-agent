@@ -12,7 +12,7 @@ import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { clientFor } from "../model/clientFactory.ts";
 import { CompatClient } from "../model/compatClient.ts";
-import { createFullRegistry, powershellTool, ReadState, runShell as runShellCapture, type ToolContext } from "../tools/tools.ts";
+import { createFullRegistry, powershellTool, ReadState, runShell as runShellCapture, sandboxPrefix, probeSandboxWrapper, type ToolContext } from "../tools/tools.ts";
 import { createDefaultPermissions, isPermissionMode, PERMISSION_MODES, type PermissionMode } from "../permissions/permissions.ts";
 import { loadPermissionRules, rememberAllowRule } from "../permissions/permissionsStore.ts";
 import { runAgent, type AgentEvent, type AskInfo } from "../agent/agent.ts";
@@ -291,6 +291,19 @@ async function main(): Promise<void> {
       process.exit(1);
     }
     for (const w of rpf.warnings) console.warn(`⚠️  ${w}`);
+  }
+  // Sandbox wrapper (QWEN_HARNESS_SANDBOX) sanity: if set, prove it can actually run a command THROUGH the wrapper — a
+  // broken/typo'd wrapper otherwise fails EVERY command cryptically. Warn, don't block (a broken wrapper fails closed;
+  // read-only chat still works), so the user sees the real cause once, at startup rather than per command.
+  const sbx = sandboxPrefix();
+  if (sbx.length > 0) {
+    const probe = probeSandboxWrapper(sbx);
+    if (!probe.ok) {
+      console.warn(
+        `⚠️  QWEN_HARNESS_SANDBOX is set ("${sbx[0]}") but a test command failed to run through it: ${probe.detail}\n` +
+          `   Commands that run through the sandbox will fail (or silently do nothing) until you fix or unset it (see USER-GUIDE "Running contained").`,
+      );
+    }
   }
   // A9: warn (don't block) if the LOCAL model(s) likely won't fit — single AND multi. Only Ollama-routed models
   // load locally; remote /v1 (compat) models run on the provider, so exclude them (no spurious warning on a remote run).

@@ -424,7 +424,8 @@ way to keep the agent off the rest of your machine is to run the whole tool insi
   command runs inside it — e.g. `QWEN_HARNESS_SANDBOX="bwrap --ro-bind / / --bind . . --unshare-net"`
   (bubblewrap) or a `sandbox-exec -f profile.sb` profile (macOS). Unset = normal behavior. On Windows this
   hook does **not** wrap PowerShell (a native Windows shell can't run inside a Linux sandbox) — use Docker or
-  WSL2 for real Windows containment.
+  WSL2 for real Windows containment. **On startup the harness checks the wrapper can actually run a command** —
+  a broken/typo'd/missing wrapper prints one clear warning instead of silently failing every later command.
 
 **Project conventions.** Drop an `AGENTS.md` or `.qwen-harness.md` in your project with rules (e.g. "answer
 in French", "use tabs, not spaces") and the tool loads them into every prompt for that project.
