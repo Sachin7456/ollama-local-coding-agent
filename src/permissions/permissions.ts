@@ -314,6 +314,12 @@ export class PermissionEngine {
         return { decision: "ask", reason: "a possibly-destructive shell command — confirm even in this mode", confirmEveryTime: true };
       }
     }
+    // 1d. plan mode is read-only PLANNING: no local changes AND no network egress. Deny web_fetch here — BEFORE the ask
+    // rules (step 4) — so a seeded "ask" rule (added under --web) can't turn planning into an outbound fetch. Local
+    // read-only tools still auto-allow further down; other mutating tools still hit the plan deny at step 5.
+    if (this.cfg.mode === "plan" && req.toolName === "web_fetch") {
+      return { decision: "deny", reason: "plan mode is read-only — no web fetches while planning" };
+    }
     // 2. bypass: allow everything that wasn't explicitly denied.
     if (this.cfg.mode === "bypass") {
       return { decision: "allow", reason: "bypass mode" };
@@ -371,13 +377,15 @@ export class PermissionEngine {
   }
 }
 
-/** A default engine: a dangerous-command deny floor, nothing else pre-allowed. */
-export function createDefaultPermissions(mode: PermissionMode = "default"): PermissionEngine {
+/** A default engine: a dangerous-command deny floor, nothing else pre-allowed. `ask` seeds extra ask rules (e.g. a
+ * network-egress tool that must confirm even in acceptEdits — ask rules sit at step 4, after bypass, so bypass still
+ * allows but acceptEdits/default ask). */
+export function createDefaultPermissions(mode: PermissionMode = "default", ask: PermissionRule[] = []): PermissionEngine {
   return new PermissionEngine({
     mode,
     deny: [dangerousCommandRule()],
     allow: [],
-    ask: [],
+    ask,
   });
 }
 

@@ -13,10 +13,13 @@ import { stdin, stdout } from "node:process";
 import { clientFor } from "../model/clientFactory.ts";
 import { CompatClient } from "../model/compatClient.ts";
 import { createFullRegistry, powershellTool, ReadState, runShell as runShellCapture, sandboxPrefix, probeSandboxWrapper, type ToolContext } from "../tools/tools.ts";
-import { createDefaultPermissions, isPermissionMode, PERMISSION_MODES, type PermissionMode } from "../permissions/permissions.ts";
+import { createDefaultPermissions, isPermissionMode, PERMISSION_MODES, type PermissionMode, type PermissionRule } from "../permissions/permissions.ts";
 import { loadPermissionRules, rememberAllowRule } from "../permissions/permissionsStore.ts";
 import { runAgent, type AgentEvent, type AskInfo } from "../agent/agent.ts";
 import { formatVerifyFailure, verifyOutcome, VERIFY_MAX_ATTEMPTS, VERIFY_TIMEOUT_MS } from "../agent/verify.ts";
+import { WebOrigins } from "../web/origins.ts";
+import { createWebFetchTool } from "../web/webTools.ts";
+import { sanitizeInvisible } from "../web/safety.ts";
 import { resolveModel, resolveModelTag, resolveWorkerModelTag, resolveRouting, fileRegistryModels, getModels, OLLAMA_BASE_URL } from "../model/config.ts";
 import { preflight, remotePreflight, formatPreflight, checkMemoryHeadroom } from "../cli/preflight.ts";
 import { interruptAction, shellGuidance, parseAskReply, parseTrustReply, runLines, isCommandLine } from "../cli/repl.ts";
@@ -109,6 +112,7 @@ interface CliArgs {
   maxTurns?: number;
   json: boolean; // --json / --output-format json: emit one JSON event per line (clean for scripts/piping)
   verify?: string; // --verify "<cmd>": run this check after each completed task; on failure the agent fixes it (M15)
+  web: boolean; // --web: enable the opt-in web_fetch tool (off by default — untrusted-content + exfil surface, M11)
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -121,6 +125,7 @@ function parseArgs(argv: string[]): CliArgs {
   let maxTurns: number | undefined;
   let json = false;
   let verify: string | undefined;
+  let web = false;
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -141,6 +146,7 @@ function parseArgs(argv: string[]): CliArgs {
     } else if (a === "--resume" || a === "-r") resume = argv[++i];
     else if (a === "--list-sessions") listSessions = true;
     else if (a === "--verify") verify = argv[++i];
+    else if (a === "--web") web = true;
     else if (a === "--json") json = true;
     else if (a === "--output-format") {
       const f = argv[++i];
@@ -150,11 +156,11 @@ function parseArgs(argv: string[]): CliArgs {
         process.exit(1);
       }
     } else if (a.startsWith("-") && a !== "-" && !/^-\d/.test(a)) {
-      console.error(`⛔ unknown flag "${a}". Valid: --model, --worker, --mode, --multi, --max-turns, --resume, --list-sessions, --verify, --json, --output-format`);
+      console.error(`⛔ unknown flag "${a}". Valid: --model, --worker, --mode, --multi, --max-turns, --resume, --list-sessions, --verify, --web, --json, --output-format`);
       process.exit(1);
     } else rest.push(a);
   }
-  return { model, worker, task: rest.join(" ").trim() || undefined, mode, multi, resume, listSessions, maxTurns, json, verify };
+  return { model, worker, task: rest.join(" ").trim() || undefined, mode, multi, resume, listSessions, maxTurns, json, verify, web };
 }
 
 // Event rendering now lives in ui/render.ts (themed, width-aware, markdown/diff); main.ts builds onEvent closures
@@ -197,8 +203,35 @@ async function main(): Promise<void> {
     .register(recallTool);
   // Windows: add the PowerShell shell tool (the model is steered to it via the system prompt).
   if (process.platform === "win32") registry.register(powershellTool);
+  // M11: opt-in web_fetch (off by default). URL-origin state persists across the session (seen URLs + per-turn budget).
+  const webOrigins = new WebOrigins();
+  if (args.web) {
+    registry.register(createWebFetchTool({ origins: webOrigins }));
+    // Trifecta warning: web (untrusted content) + the always-registered shell/file tools (consequential actions) = all
+    // three lethal-trifecta legs are live. web_fetch is permission-gated + can only fetch URLs already in the
+    // conversation, but the strongest isolation is containment.
+    console.warn(
+      "⚠️  --web is ON: the agent can now fetch web pages (UNTRUSTED content). Alongside shell/file tools this is the\n" +
+        "   full 'lethal trifecta' — a poisoned page could try to drive an action or exfiltrate data. web_fetch asks\n" +
+        "   first (except in bypass mode) and can only fetch URLs that already appeared here; for the strongest isolation,\n" +
+        "   run contained (Docker/WSL2).",
+    );
+  }
+  // Per genuine user turn (not continuations): reset the fetch budget + record the user's URLs as tier "user" so
+  // web_fetch may fetch them (the URL-origin exfil gate). Continuations/GoOn deliberately do NOT reset the budget.
+  const noteUserTurn = (text: string): void => {
+    if (!args.web) return;
+    webOrigins.startTurn();
+    webOrigins.addMany(text.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? [], "user");
+  };
   const startMode = args.mode === "default" && prefs.defaultMode && isPermissionMode(prefs.defaultMode) ? prefs.defaultMode : args.mode;
-  const permissions = createDefaultPermissions(startMode);
+  // web_fetch reaches the network (untrusted egress) — it must ASK even under acceptEdits (a poisoned page selecting
+  // among links is the exfil channel; the URL-showing ask is the backstop). An ask rule (step 4) fires in
+  // acceptEdits/default but NOT bypass (which returns at step 2), matching bypass's "allow everything" opt-in.
+  const webAsk: PermissionRule[] = args.web
+    ? [{ tool: "web_fetch", decision: "ask", reason: "web_fetch reaches the network — confirm the URL (untrusted egress)" }]
+    : [];
+  const permissions = createDefaultPermissions(startMode, webAsk);
   const ctx: ToolContext = { cwd: process.cwd(), readState: new ReadState() };
   // activeModel + workerModel are TAGS (registry keys), not names — routing/compaction/clientFor all key by tag,
   // and a compat tag (e.g. "gpt-oss-120b") can differ from its provider-prefixed wire name.
@@ -491,13 +524,17 @@ async function main(): Promise<void> {
     let choice: PermChoice;
     try {
       if (richInput && keySource && screenImpl) {
-        const preview = typeof info.args.command === "string" ? info.args.command : undefined;
+        const preview = typeof info.args.command === "string" ? info.args.command
+          : typeof info.args.url === "string" ? sanitizeInvisible(info.args.url) // web_fetch: show the (spoof-sanitized) URL
+          : undefined;
         choice = await permissionPrompt({ keys: keySource, screen: screenImpl, theme }, { toolName: info.toolName, reason: info.reason, preview, effect: info.effect });
       } else {
         // Plain path: for a destructive command show the effect + drop "a = always" (it is never remembered).
         if (info.effect) console.log(theme.error(`  ⚠ ${info.effect.headline}`) + theme.dim(`  — ${info.effect.result}`));
         // Show the command about to run on its own line (fall back to the args for non-shell tools) — not a JSON dump.
-        const cmdPreview = typeof info.args.command === "string" ? info.args.command : JSON.stringify(info.args);
+        const cmdPreview = typeof info.args.command === "string" ? info.args.command
+          : typeof info.args.url === "string" ? sanitizeInvisible(info.args.url)
+          : JSON.stringify(info.args);
         console.log(theme.bold("$ ") + cmdPreview);
         const opts = info.confirmEveryTime ? "y = once · N = no" : "y = once · a = always · N = no";
         const reply = parseAskReply(await ask(`⚠️  Allow ${info.toolName}?  [${info.reason}]  (${opts}) `));
@@ -1395,6 +1432,7 @@ async function main(): Promise<void> {
 
   // One-shot mode.
   if (args.task) {
+    noteUserTurn(args.task);
     await runTask(args.task);
     if (!args.json) console.log(`\n(session ${session.id} — resume: npm start -- --resume ${session.id})`); // human hint; keep the --json stream pure JSONL
     // Release raw mode held by the session-long queue holder and force a clean exit — in rich mode stdin stays raw
@@ -1751,6 +1789,7 @@ async function main(): Promise<void> {
             return true;
           }
           console.log(theme.dim("(running your composed message…)"));
+          noteUserTurn(text);
           await runTask(text);
           return true;
         }
@@ -1837,6 +1876,7 @@ async function main(): Promise<void> {
       }
     }
     try {
+      noteUserTurn(input);
       await runTask(input);
     } catch (e) {
       console.error(`Error: ${(e as Error).message}`);

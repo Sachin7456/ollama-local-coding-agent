@@ -245,6 +245,7 @@ npm start
 | `.\qwen.cmd --mode acceptEdits "task"` | start in a permission mode (default / acceptEdits / plan / bypass) |
 | `.\qwen.cmd --max-turns 40 "task"` | cap how many steps a task may take (or env `QWEN_HARNESS_MAX_TURNS`, or `/max-turns 40` in chat) |
 | `.\qwen.cmd --verify "npm test" "task"` | after the task, run a check; if it fails the agent fixes it and retries (≤3), also `/verify <cmd>` in chat |
+| `.\qwen.cmd --web "task"` | **opt-in:** let the agent fetch web pages (`web_fetch`). Off by default; asks per URL and can only fetch URLs already in the conversation — see **Web access** below |
 | `.\qwen.cmd "task" --output-format json` | machine-readable output for scripts/pipes (or `--json`) |
 
 > With `npm start` the flags go **after `--`**, e.g. `npm start -- --model deepseek-reasoner "task"`.
@@ -292,6 +293,7 @@ Copy `.env.example` to `.env` and set any of these (the full list with defaults 
 | `QWEN_HARNESS_SCROLLBACK=<lines>` | history kept for the resize/redraw replay (default `1500000`) |
 | `QWEN_HARNESS_NO_SUGGEST=1` | turn off the next-step suggestions |
 | `QWEN_HARNESS_SANDBOX="<cmd>"` | run every bash command inside a sandbox wrapper (Linux/macOS) |
+| `QWEN_HARNESS_WEB_ALLOW_LOOPBACK=1` | with `--web`, permit fetching a **loopback** dev server (`127.0.0.1`/`::1`); private-network + cloud-metadata addresses stay blocked |
 | `QWEN_HARNESS_DIR=<path>` | where sessions + memory live (default `~/.qwen-harness`) |
 | `NO_COLOR=1` | disable all colors |
 
@@ -426,6 +428,22 @@ way to keep the agent off the rest of your machine is to run the whole tool insi
   hook does **not** wrap PowerShell (a native Windows shell can't run inside a Linux sandbox) — use Docker or
   WSL2 for real Windows containment. **On startup the harness checks the wrapper can actually run a command** —
   a broken/typo'd/missing wrapper prints one clear warning instead of silently failing every later command.
+
+**Web access (opt-in, off by default).** Start with `--web` to give the agent a `web_fetch` tool that reads a
+URL and returns its readable text. It is built to be cautious:
+- **Only URLs already in the conversation.** It can fetch a link you typed or one found on a page it already
+  fetched — it **cannot** fetch a URL it made up. This blocks the classic "encode a secret into a URL and
+  fetch it out" exfiltration.
+- **Asks every time** (showing the URL) — even in `acceptEdits` mode; only `--mode bypass` skips the ask.
+- **Blocks internal targets** (SSRF): loopback, private networks, and cloud-metadata addresses are refused;
+  it resolves the host and pins that address so a name can't rebind to an internal one mid-fetch.
+- **Treats every page as untrusted data**, not instructions, and strips hidden/invisible characters.
+- To fetch a **local dev server**, add `QWEN_HARNESS_WEB_ALLOW_LOOPBACK=1` (loopback only; private/metadata
+  stay blocked).
+
+> With `--web` on **alongside** the shell/file tools, a poisoned page could in principle try to drive an
+> action — the "lethal trifecta." The harness prints a startup warning; for the strongest isolation, run
+> contained (Docker/WSL2) when combining web with write access.
 
 **Project conventions.** Drop an `AGENTS.md` or `.qwen-harness.md` in your project with rules (e.g. "answer
 in French", "use tabs, not spaces") and the tool loads them into every prompt for that project.
