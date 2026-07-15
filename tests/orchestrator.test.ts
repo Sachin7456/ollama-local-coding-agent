@@ -236,3 +236,22 @@ test("A8: without projectRules, no rules block is added (regression guard)", asy
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("workerGuidance (shell+web steer) threads into the WORKER prompt, not the orchestrator's (multi-agent parity)", async () => {
+  const srv = await capturingModelServer(orchReply);
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "qh-wg-"));
+  try {
+    const deps: OrchestratorDeps = {
+      client: srv.client, permissions: createDefaultPermissions("default"), ctx: { cwd: tmp },
+      gate: new Semaphore(2), orchestratorModel: "qwen3-coder:30b", workerModel: "qwen2.5-coder:7b",
+      maxWorkerTurns: 3, workerGuidance: "Web access: you have web_search and web_fetch; never curl/wget in the shell.",
+    };
+    await runOrchestrator({ task: "go", deps });
+    assert.match(srv.sysFor("qwen2.5-coder:7b"), /web_fetch/, "worker prompt carries the web/shell steer");
+    assert.match(srv.sysFor("qwen2.5-coder:7b"), /worker agent/, "base worker framing kept");
+    assert.doesNotMatch(srv.sysFor("qwen3-coder:30b"), /web_fetch/, "orchestrator has no web/shell tools → not steered");
+  } finally {
+    await srv.close();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});

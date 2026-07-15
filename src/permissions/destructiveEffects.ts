@@ -435,3 +435,31 @@ export function looksPotentiallyDestructive(cmd: string): boolean {
   const s = cmd.toLowerCase().replace(/["'$`]/g, ""); // strip quotes/$/backtick so r""m, $'rm', python rmtree all show
   return DESTRUCTIVE_WORD.test(s) || DESTRUCTIVE_PHRASE.some((re) => re.test(s));
 }
+
+// ── Shell NETWORK-EGRESS scan (curl / wget / Invoke-WebRequest / …) ─────────────────────────────────────────────────
+// The web_fetch / web_search tools carry the whole outbound-safety pipeline (SSRF resolve-check, URL-origin gate,
+// content sanitize, per-domain permission). A raw shell HTTP client bypasses ALL of it — so the permission engine must
+// see it and never let it run silently. This is a TIGHT list of ad-hoc HTTP/egress clients, NOT a broad "network"
+// scan: dev-legit egress (git, npm, pip, apt, docker, go, cargo, ssh/scp) is deliberately EXCLUDED so normal work is
+// never gated. HIGH-RECALL like the destructive scan — a match only ASKS (or DENYs under QWEN_HARNESS_SHELL_NET=deny),
+// so a rare false positive (echo "curl up") is one harmless extra confirm. NOT airtight: a language runtime
+// (python -c urllib, node fetch) or a written-then-run script can still egress; the complete boundary is an OS sandbox
+// (unavailable zero-dep on native Windows — see DEFERRED). This closes the SILENT-shell-fetch hole + steers to web_fetch.
+const NET_FETCH_VERB =
+  /\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|start-bitstransfer|bitsadmin|ncat|netcat|telnet)\b/;
+const NET_FETCH_FORM = [
+  /(?:^|[|&;(])\s*nc\b/, //                          netcat as a COMMAND head only — NOT `grep nc` / `npm install nc` (2-letter FP magnet)
+  /\.download(?:string|file|data)\s*\(/, //          $wc.DownloadString('http://…')
+  /\bnew-object\b[^\n]*\bnet\.webclient\b/, //       New-Object System.Net.WebClient
+  /\[\s*(?:system\.)?net\.web(?:client|request)/, // [System.Net.WebClient] / [System.Net.WebRequest]::Create
+  /\[\s*(?:system\.)?net\.http/, //                  [System.Net.Http.HttpClient]
+  /\/dev\/(?:tcp|udp)\//, //                         bash TCP/UDP pseudo-device: cat < /dev/tcp/host/80
+  /\bcertutil\b[^\n]*(?:urlcache|https?:\/\/)/, //   certutil -urlcache …URL (Windows download LOLBin) — NOT local -hashfile
+];
+/** Does this shell command reach the network via an ad-hoc HTTP/egress client? yes/no for the egress guard in
+ *  permissions.decide(). Mirrors looksPotentiallyDestructive (strip quotes, high-recall scan) but does NOT strip `$`
+ *  (that only manufactured `$nc`/`$curl` false positives at zero detection benefit — the FORM patterns match anyway). */
+export function looksLikeShellNetFetch(command: string): boolean {
+  const s = command.toLowerCase().replace(/["'`]/g, "");
+  return NET_FETCH_VERB.test(s) || NET_FETCH_FORM.some((re) => re.test(s));
+}

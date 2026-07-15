@@ -8,12 +8,13 @@
 // Provides the interactive REPL with terminal permission prompts + config wiring.
 
 import "../cli/loadEnv.ts"; // MUST be first: load .env into process.env before config is read
+import { parseArgs, applyEnvFlags } from "./args.ts"; // CLI parsing + .env feature-flag fallbacks (extracted, testable)
 import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { clientFor } from "../model/clientFactory.ts";
 import { CompatClient } from "../model/compatClient.ts";
 import { createFullRegistry, powershellTool, ReadState, runShell as runShellCapture, sandboxPrefix, probeSandboxWrapper, type ToolContext, type Tool } from "../tools/tools.ts";
-import { createDefaultPermissions, isPermissionMode, PERMISSION_MODES, type PermissionMode, type PermissionRule } from "../permissions/permissions.ts";
+import { createDefaultPermissions, isPermissionMode, PERMISSION_MODES, type PermissionRule } from "../permissions/permissions.ts";
 import { loadPermissionRules, rememberAllowRule } from "../permissions/permissionsStore.ts";
 import { runAgent, type AgentEvent, type AskInfo } from "../agent/agent.ts";
 import { formatVerifyFailure, verifyOutcome, VERIFY_MAX_ATTEMPTS, VERIFY_TIMEOUT_MS } from "../agent/verify.ts";
@@ -22,7 +23,7 @@ import { createWebFetchTool, createWebSearchTool } from "../web/webTools.ts";
 import { sanitizeInvisible } from "../web/safety.ts";
 import { resolveModel, resolveModelTag, resolveWorkerModelTag, resolveRouting, fileRegistryModels, getModels, OLLAMA_BASE_URL } from "../model/config.ts";
 import { preflight, remotePreflight, formatPreflight, checkMemoryHeadroom } from "../cli/preflight.ts";
-import { interruptAction, shellGuidance, parseAskReply, parseTrustReply, runLines, isCommandLine } from "../cli/repl.ts";
+import { interruptAction, shellGuidance, webGuidance, parseAskReply, parseTrustReply, runLines, isCommandLine } from "../cli/repl.ts";
 import { Semaphore } from "../orchestration/gate.ts";
 import { runOrchestrator } from "../orchestration/orchestrator.ts";
 import { Session, listSessions, validateAndRecoverCwd, setSessionTitle, setSessionResume, sessionTitle, harnessDir, deleteSession, pruneEmptySessions } from "../state/session.ts";
@@ -101,73 +102,13 @@ const CRITICAL_RULES = `Most important — every turn:
 - For a multi-step task, do ONE step per turn: emit the FIRST tool call now — don't outline a plan or wait for permission.
 - Give the final answer only when the task is actually done: a 1-2 sentence summary, with no tool call.`;
 
-interface CliArgs {
-  model?: string;
-  worker?: string;
-  task?: string;
-  mode: PermissionMode;
-  multi: boolean;
-  resume?: string;
-  listSessions: boolean;
-  maxTurns?: number;
-  json: boolean; // --json / --output-format json: emit one JSON event per line (clean for scripts/piping)
-  verify?: string; // --verify "<cmd>": run this check after each completed task; on failure the agent fixes it (M15)
-  web: boolean; // --web: enable the opt-in web_fetch tool (off by default — untrusted-content + exfil surface, M11)
-}
-
-function parseArgs(argv: string[]): CliArgs {
-  let model: string | undefined;
-  let worker: string | undefined;
-  let mode: PermissionMode = "default";
-  let multi = false;
-  let resume: string | undefined;
-  let listSessions = false;
-  let maxTurns: number | undefined;
-  let json = false;
-  let verify: string | undefined;
-  let web = false;
-  const rest: string[] = [];
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--model" || a === "-m") model = argv[++i];
-    else if (a === "--worker") worker = argv[++i];
-    else if (a === "--mode") {
-      const m = argv[++i];
-      if (m !== undefined && isPermissionMode(m)) mode = m;
-      else {
-        console.error(`⛔ invalid --mode "${m}". Valid: ${PERMISSION_MODES.join(", ")}`);
-        process.exit(1);
-      }
-    }
-    else if (a === "--multi") multi = true;
-    else if (a === "--max-turns") {
-      const n = Number(argv[++i]);
-      if (Number.isFinite(n) && n > 0) maxTurns = Math.trunc(n);
-    } else if (a === "--resume" || a === "-r") resume = argv[++i];
-    else if (a === "--list-sessions") listSessions = true;
-    else if (a === "--verify") verify = argv[++i];
-    else if (a === "--web") web = true;
-    else if (a === "--json") json = true;
-    else if (a === "--output-format") {
-      const f = argv[++i];
-      if (f === "json") json = true;
-      else if (f !== "text" && f !== undefined) {
-        console.error(`⛔ invalid --output-format "${f}". Valid: text, json`);
-        process.exit(1);
-      }
-    } else if (a.startsWith("-") && a !== "-" && !/^-\d/.test(a)) {
-      console.error(`⛔ unknown flag "${a}". Valid: --model, --worker, --mode, --multi, --max-turns, --resume, --list-sessions, --verify, --web, --json, --output-format`);
-      process.exit(1);
-    } else rest.push(a);
-  }
-  return { model, worker, task: rest.join(" ").trim() || undefined, mode, multi, resume, listSessions, maxTurns, json, verify, web };
-}
+// CliArgs + parseArgs + applyEnvFlags moved to ./args.ts (so they unit-test without booting main()).
 
 // Event rendering now lives in ui/render.ts (themed, width-aware, markdown/diff); main.ts builds onEvent closures
 // from it (see runTask) so the single-agent (streaming) and multi-agent (scoped) paths share one renderer.
 
 async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
+  const args = applyEnvFlags(parseArgs(process.argv.slice(2))); // CLI flags win; QWEN_HARNESS_* env enables absent toggles
 
   if (args.listSessions) {
     const sessions = listSessions();
@@ -227,7 +168,9 @@ async function main(): Promise<void> {
     webOrigins.startTurn();
     webOrigins.addMany(text.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? [], "user");
   };
-  const startMode = args.mode === "default" && prefs.defaultMode && isPermissionMode(prefs.defaultMode) ? prefs.defaultMode : args.mode;
+  // Precedence CLI > env > stored pref: use prefs.defaultMode only when the mode was set by NEITHER the CLI nor env
+  // (args.modeSet is true if either did) — so an explicit `--mode default` / `QWEN_HARNESS_MODE` isn't overridden by a pref.
+  const startMode = !args.modeSet && prefs.defaultMode && isPermissionMode(prefs.defaultMode) ? prefs.defaultMode : args.mode;
   // web_fetch reaches the network (untrusted egress) — it must ASK even under acceptEdits (a poisoned page selecting
   // among links is the exfil channel; the URL-showing ask is the backstop). An ask rule (step 4) fires in
   // acceptEdits/default but NOT bypass (which returns at step 2), matching bypass's "allow everything" opt-in.
@@ -237,7 +180,15 @@ async function main(): Promise<void> {
         { tool: "web_search", decision: "ask", reason: "web_search reaches the network — confirm the search backend (untrusted egress)" },
       ]
     : [];
-  const permissions = createDefaultPermissions(startMode, webAsk);
+  // Shell network-egress policy: "deny" hard-blocks curl/wget/Invoke-WebRequest (steers to web_fetch); default "ask"
+  // force-confirms every time. A permission POLICY (not a --flag) → env-only, per the ".env controls features" rule.
+  const shellNet = process.env.QWEN_HARNESS_SHELL_NET?.trim().toLowerCase() === "deny" ? "deny" : "ask";
+  const permissions = createDefaultPermissions(startMode, webAsk, shellNet);
+  if (startMode === "bypass") {
+    // bypass auto-allows EVERY tool (the dangerous-command floor still applies). Warn loudly — especially since it can
+    // now be a standing default from QWEN_HARNESS_MODE in .env, which a user could set once and forget.
+    console.warn("⚠️  bypass mode: every tool runs WITHOUT asking (only the dangerous-command floor remains). Set QWEN_HARNESS_MODE / --mode back to default to restore prompts.");
+  }
   const ctx: ToolContext = { cwd: process.cwd(), readState: new ReadState() };
   // activeModel + workerModel are TAGS (registry keys), not names — routing/compaction/clientFor all key by tag,
   // and a compat tag (e.g. "gpt-oss-120b") can differ from its provider-prefixed wire name.
@@ -924,7 +875,7 @@ async function main(): Promise<void> {
           "with the ordered steps (each step + a one-line note on HOW you'll do it) instead of writing prose, so the " +
           "user can review and approve it."
         : "";
-    const sysPrompt = `${base}\n\n${shellGuidance(process.platform)}${planNudge}\n\n${CRITICAL_RULES}`; // critical rules LAST (recency for small models)
+    const sysPrompt = `${base}\n\n${shellGuidance(process.platform)}\n\n${webGuidance(args.web)}${planNudge}\n\n${CRITICAL_RULES}`; // critical rules LAST (recency for small models)
     // Render the agent's event stream via ui/render.ts. Single-agent streams text live (raw); multi-agent is
     // non-streaming so its text gets markdown. Both track context% for the status line; quiet mode hides the meter.
     let stopSpin: (() => void) | null = null;
@@ -1293,6 +1244,7 @@ async function main(): Promise<void> {
               maxWorkerTurns: 10,
               webTools, // --web: share the SAME web tools (+ WebOrigins) with workers; [] when --web is off
               projectRules, // A8: a trusted project's rules apply in multi-agent mode too
+              workerGuidance: `${shellGuidance(process.platform)}\n\n${webGuidance(args.web)}`, // workers get the same shell+web steer as the single agent
               signal: ac.signal,
             },
             maxTurns,

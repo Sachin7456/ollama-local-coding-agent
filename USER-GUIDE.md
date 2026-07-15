@@ -293,7 +293,13 @@ Copy `.env.example` to `.env` and set any of these (the full list with defaults 
 | `QWEN_HARNESS_SCROLLBACK=<lines>` | history kept for the resize/redraw replay (default `1500000`) |
 | `QWEN_HARNESS_NO_SUGGEST=1` | turn off the next-step suggestions |
 | `QWEN_HARNESS_SANDBOX="<cmd>"` | run every bash command inside a sandbox wrapper (Linux/macOS) |
+| `QWEN_HARNESS_WEB=1` | turn the web tools on persistently — the `.env` equivalent of `--web` |
+| `QWEN_HARNESS_MULTI=1` | turn multi-agent (orchestrator + workers) on — the `.env` equivalent of `--multi` |
+| `QWEN_HARNESS_MODE=<mode>` | start in a permission mode (`default`/`acceptEdits`/`plan`/`bypass`) — the `.env` equivalent of `--mode` |
+| `QWEN_HARNESS_VERIFY="<cmd>"` | run a check after each task — the `.env` equivalent of `--verify` |
+| `QWEN_HARNESS_JSON=1` | JSONL output — the `.env` equivalent of `--json`. **A CLI flag always overrides its env var.** |
 | `QWEN_HARNESS_WEB_ALLOW_LOOPBACK=1` | with `--web`, permit fetching a **loopback** dev server (`127.0.0.1`/`::1`); private-network + cloud-metadata addresses stay blocked |
+| `QWEN_HARNESS_SHELL_NET=deny` | a shell `curl`/`wget`/`Invoke-WebRequest` bypasses the `web_fetch` safety pipeline, so it is **always gated**. Default (unset) confirms every time; `deny` hard-blocks it and steers the model to `web_fetch` |
 | `QWEN_HARNESS_SEARCH_URL` + `QWEN_HARNESS_SEARCH_KEY` | with `--web`, enable `web_search` against a **Tavily-compatible** endpoint (`{results:[{title,url,content}]}`) using your API key (free tier at tavily.com); no provider bundled |
 | `QWEN_HARNESS_SEARCH_MODE=searxng` | use a **SearXNG** backend instead (keyless): `web_search` does a `GET ?q=&format=json` against `QWEN_HARNESS_SEARCH_URL` — self-host SearXNG for reliability (public instances rate-limit/disable the JSON API) |
 | `QWEN_HARNESS_DIR=<path>` | where sessions + memory live (default `~/.qwen-harness`) |
@@ -445,6 +451,13 @@ URL and returns its readable text. It is built to be cautious:
 - **Treats every page as untrusted data**, not instructions, and strips hidden/invisible characters.
 - To fetch a **local dev server**, add `QWEN_HARNESS_WEB_ALLOW_LOOPBACK=1` (loopback only; private/metadata
   stay blocked).
+
+**Shell web-fetch is gated.** A shell `curl`/`wget`/`Invoke-WebRequest`/`irm`/`nc` would sidestep all of the
+above (SSRF checks, the URL gate, sanitizing), so the permission gate treats it as network egress: it **asks
+every time** (never runs silently — not even in `acceptEdits` or `bypass`), and denies it while planning. Set
+`QWEN_HARNESS_SHELL_NET=deny` to hard-block it and push the agent to the `web_fetch` tool instead. This is a
+best-effort steer on the command text, not an airtight boundary — a language runtime (`python -c urllib`) can
+still reach the network; for a hard guarantee run the harness inside a container/VM with a network policy.
 
 **Web search (`web_search`).** With `--web`, the agent can also *search* the web to discover pages, then
 `web_fetch` a result. It needs a search backend **you** configure (no provider is bundled) — two options:

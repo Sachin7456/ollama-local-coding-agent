@@ -86,7 +86,8 @@ export function createWebFetchTool(deps: WebFetchDeps): Tool {
           return `Redirected off-site (NOT followed, for safety): ${sanitizeInvisible(res.redirect)}\n` +
             "If you want that page, call web_fetch on it explicitly.";
         }
-        return `web_fetch failed: ${sanitizeInvisible(res.error)}`; // error carries attacker text (server Content-Type / host)
+        // error carries attacker text (server Content-Type / host) — sanitized. Steer OFF the shell (gated) rather than curl.
+        return `web_fetch failed: ${sanitizeInvisible(res.error)}. Don't retry this via the shell (curl/wget) — it's gated; report the failure to the user instead.`;
       }
 
       // 5. Link-preserving strip (extracted links become the tier-3 origin set) → sanitize → untrusted-source wrap.
@@ -152,9 +153,12 @@ export function createWebSearchTool(deps: WebSearchDeps): Tool {
       } catch (e) {
         const msg = (e as Error).message;
         if (/no search backend configured/i.test(msg)) {
-          return "web_search is not configured. Set QWEN_HARNESS_SEARCH_URL + QWEN_HARNESS_SEARCH_KEY to a Tavily-compatible search endpoint.";
+          return "web_search is not configured. Set QWEN_HARNESS_SEARCH_URL + QWEN_HARNESS_SEARCH_KEY to a Tavily-compatible " +
+            "search endpoint. Do NOT fall back to the shell to search — tell the user web_search isn't set up.";
         }
-        return `web_search failed: ${sanitizeInvisible(msg)}`;
+        // Steer away from the shell fallback (curl/wget/Invoke-WebRequest are gated) — the incident that motivated this.
+        return `web_search failed: ${sanitizeInvisible(msg)}. Do not fall back to the shell (curl/wget/Invoke-WebRequest) — ` +
+          "it is gated. If a URL already appeared here, try web_fetch on it; otherwise tell the user search is unavailable.";
       }
 
       // 3. Dedupe by canonical URL, keep http(s) only, record them as tier "search" (web_fetch may then follow them).

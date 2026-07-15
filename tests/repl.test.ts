@@ -2,7 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { interruptAction, shellGuidance, parseAskReply, parseTrustReply, runLines, isCommandLine } from "../src/cli/repl.ts";
+import { interruptAction, shellGuidance, webGuidance, parseAskReply, parseTrustReply, runLines, isCommandLine } from "../src/cli/repl.ts";
 
 // a tiny async-iterable of lines (stands in for piped readline input)
 async function* lines(...xs: string[]): AsyncGenerator<string> {
@@ -19,6 +19,23 @@ test("shellGuidance: powershell on Windows, bash elsewhere", () => {
   assert.match(shellGuidance("win32"), /Get-Process/);
   assert.match(shellGuidance("linux"), /bash/i);
   assert.match(shellGuidance("darwin"), /bash/i);
+});
+
+test("webGuidance(true): advertises web_search/web_fetch, forbids shell fetch, keeps live-data honesty", () => {
+  const g = webGuidance(true);
+  assert.match(g, /web_search/);
+  assert.match(g, /web_fetch/);
+  assert.match(g, /never.*shell|curl|Invoke-WebRequest/i, "tells the model NOT to shell-fetch");
+  assert.match(g, /secondary\/aggregator/i, "allows secondary sites — do not over-refuse (user's caveat)");
+  assert.match(g, /fabricate/i, "forbids fabricating live data");
+});
+
+test("webGuidance(false): says web is off + gated, no shell scrape, no fabrication", () => {
+  const g = webGuidance(false);
+  assert.match(g, /off|disabled|cannot reach/i);
+  assert.match(g, /gated/i);
+  assert.match(g, /shell/i);
+  assert.match(g, /fabricate/i);
 });
 
 test("parseAskReply: y/yes → once, a/always → always, else → no", () => {

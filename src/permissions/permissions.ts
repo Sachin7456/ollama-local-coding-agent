@@ -7,13 +7,15 @@
 //
 // Decision order in decide():
 //   1. deny rules   -> deny      (wins over everything, including bypass)
+//   1b/1c. destructive-command guard + auto-run tripwire (target-aware; before bypass/allow so neither can skip them)
+//   1c-bis. shell network egress (curl/wget/Invoke-WebRequest/…) -> ask every time, or deny under QWEN_HARNESS_SHELL_NET=deny
 //   2. bypass mode  -> allow
 //   3. allow rules  -> allow
 //   4. ask rules    -> ask
 //   5. safe read-only bash command -> allow (bash is the universal exploration tool);
 //      then: read-only tool -> allow; plan -> deny; acceptEdits -> allow; else ask
 
-import { classifyCommand, looksPotentiallyDestructive, type DestructiveEffect } from "./destructiveEffects.ts";
+import { classifyCommand, looksLikeShellNetFetch, looksPotentiallyDestructive, type DestructiveEffect } from "./destructiveEffects.ts";
 
 export type PermissionDecision = "allow" | "ask" | "deny";
 export type PermissionMode = "default" | "acceptEdits" | "plan" | "bypass";
@@ -54,6 +56,9 @@ export interface PermissionConfig {
   deny: PermissionRule[];
   allow: PermissionRule[];
   ask: PermissionRule[];
+  /** Shell network-egress policy (curl/wget/Invoke-WebRequest/…): "ask" (default) force-confirms every time;
+   *  "deny" hard-blocks and steers to web_fetch. Set from QWEN_HARNESS_SHELL_NET. Undefined = "ask". */
+  shellNetPolicy?: "ask" | "deny";
 }
 
 function ruleMatches(rule: PermissionRule, req: PermissionRequest): boolean {
@@ -146,6 +151,16 @@ function tripwireShell(req: PermissionRequest): boolean {
   if (req.toolName !== "bash" && req.toolName !== "powershell") return false;
   for (const field of [req.args.command, req.args.cmd, req.args.script]) {
     if (typeof field === "string" && field && looksPotentiallyDestructive(field)) return true;
+  }
+  return false;
+}
+
+/** Does a shell request reach the network via an ad-hoc HTTP/egress client (curl/wget/Invoke-WebRequest/nc/…)? Same
+ *  command-field surface as classifyRequest/tripwireShell (OCP — a future exec/run tool's field is covered here too). */
+function netFetchShell(req: PermissionRequest): boolean {
+  if (req.toolName !== "bash" && req.toolName !== "powershell") return false;
+  for (const field of [req.args.command, req.args.cmd, req.args.script]) {
+    if (typeof field === "string" && field && looksLikeShellNetFetch(field)) return true;
   }
   return false;
 }
@@ -328,6 +343,24 @@ export class PermissionEngine {
         return { decision: "ask", reason: "a possibly-destructive shell command — confirm even in this mode", confirmEveryTime: true };
       }
     }
+    // 1c-bis. SHELL NETWORK EGRESS. curl / wget / Invoke-WebRequest / irm / WebClient / nc from the shell bypass the
+    // web_fetch/web_search safety pipeline (SSRF resolve-check, URL-origin gate, content sanitize, per-domain ask)
+    // ENTIRELY. Never let shell egress run silently: force a confirm in EVERY mode — or DENY when the operator sets
+    // QWEN_HARNESS_SHELL_NET=deny — and steer the model to web_fetch. Placed BEFORE bypass (2) and allow rules (3) so
+    // neither those modes NOR a remembered "always allow" can turn it into a silent outbound request; confirmEveryTime
+    // means the choice is never remembered. HONEST LIMIT: a name scan is a mitigation, not an airtight boundary — a
+    // language runtime (python -c urllib, node fetch) or a written-then-run script can still egress (see DEFERRED).
+    if (netFetchShell(req)) {
+      if (this.cfg.mode === "plan") return { decision: "deny", reason: "plan mode is read-only — no network egress" };
+      if (this.cfg.shellNetPolicy === "deny") {
+        return { decision: "deny", reason: "shell network fetch is disabled (QWEN_HARNESS_SHELL_NET=deny) — use the web_fetch / web_search tool instead" };
+      }
+      return {
+        decision: "ask",
+        reason: "shell network fetch bypasses web safety — prefer the web_fetch tool; approve only if you trust this exact URL/command",
+        confirmEveryTime: true,
+      };
+    }
     // 1d. plan mode is read-only PLANNING: no local changes AND no network egress. Deny web_fetch here — BEFORE the ask
     // rules (step 4) — so a seeded "ask" rule (added under --web) can't turn planning into an outbound fetch. Local
     // read-only tools still auto-allow further down; other mutating tools still hit the plan deny at step 5.
@@ -394,12 +427,17 @@ export class PermissionEngine {
 /** A default engine: a dangerous-command deny floor, nothing else pre-allowed. `ask` seeds extra ask rules (e.g. a
  * network-egress tool that must confirm even in acceptEdits — ask rules sit at step 4, after bypass, so bypass still
  * allows but acceptEdits/default ask). */
-export function createDefaultPermissions(mode: PermissionMode = "default", ask: PermissionRule[] = []): PermissionEngine {
+export function createDefaultPermissions(
+  mode: PermissionMode = "default",
+  ask: PermissionRule[] = [],
+  shellNet: "ask" | "deny" = "ask",
+): PermissionEngine {
   return new PermissionEngine({
     mode,
     deny: [dangerousCommandRule()],
     allow: [],
     ask,
+    shellNetPolicy: shellNet,
   });
 }
 

@@ -25,6 +25,33 @@ export function shellGuidance(platform: string): string {
   return "You are on macOS/Linux. Use the `bash` tool for shell + system tasks (ls, find, grep, ps, du).";
 }
 
+/**
+ * Web-access guidance for the system prompt. Routes all web access through the gated web_fetch/web_search tools (never
+ * the shell — curl/wget/Invoke-WebRequest are permission-gated), and teaches HONEST handling of truly-live data:
+ * actually search first (secondary/aggregator sites included), refuse only after a genuine attempt, never fabricate.
+ * Pure (takes the on/off flag) so it's unit-testable.
+ */
+export function webGuidance(webOn: boolean): string {
+  const live =
+    "Truly real-time values (live train/flight position, live prices, right-now weather) may not sit on any fetchable " +
+    "page — never fabricate them. But do NOT refuse pre-emptively: search first, and if the OFFICIAL site lacks it, " +
+    "secondary/aggregator sites are fine to use. Only when a genuine search/fetch cannot surface it, say what you " +
+    "found and where the live value lives (the official app/site).";
+  if (webOn) {
+    return (
+      "Web access: you have `web_search` (find pages) and `web_fetch` (read a URL already shown here). Use THESE for " +
+      "anything on the web — NEVER fetch pages with the shell (curl/wget/Invoke-WebRequest are gated and bypass " +
+      "safety). To answer a current-info question, actually search: call web_search, then web_fetch the best " +
+      "result(s). " + live
+    );
+  }
+  return (
+    "Web access is OFF and shell web-fetch (curl/wget/Invoke-WebRequest) is gated — you cannot reach the web right " +
+    "now. For anything needing the web or live data, say plainly you can't fetch it and point the user to enable web " +
+    "(or to the source). Do NOT scrape via the shell and do NOT fabricate. " + live
+  );
+}
+
 /** Parse a permission-prompt reply: y/yes → once, a/always → always, anything else → no. */
 export function parseAskReply(input: string): "once" | "always" | "no" {
   const s = input.trim().toLowerCase();

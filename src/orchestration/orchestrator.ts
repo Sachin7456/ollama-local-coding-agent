@@ -58,6 +58,10 @@ export interface OrchestratorDeps {
   webTools?: Tool[];
   /** A8: trusted per-project rules block folded into the orchestrator + worker system prompts ("" / undefined = none). */
   projectRules?: string;
+  /** Shell + web guidance (same block the single-agent prompt gets) folded into each WORKER prompt — so workers route
+   *  web access through web_fetch/web_search and handle live-data honestly, not via the shell. The orchestrator itself
+   *  has no shell/web tools, so it doesn't need it. ("" / undefined = none.) */
+  workerGuidance?: string;
   /** abort the orchestrator AND all workers' in-flight requests (Ctrl+C / exit) */
   signal?: AbortSignal;
 }
@@ -106,7 +110,7 @@ export function makeSpawnAgentsTool(deps: OrchestratorDeps): Tool {
               permissions: deps.permissions,
               ctx: subCtx,
               model: deps.workerModel,
-              systemPrompt: withProjectRules(WORKER_PROMPT, deps.projectRules),
+              systemPrompt: withProjectRules(deps.workerGuidance ? `${WORKER_PROMPT}\n\n${deps.workerGuidance}` : WORKER_PROMPT, deps.projectRules),
               userMessage: task,
               gate: deps.gate,
               onAsk: deps.onAsk,
