@@ -42,6 +42,8 @@ export interface PermissionRule {
   decision: PermissionDecision;
   /** match only when `args.command` equals this OR starts with `prefix + " "` (word-boundary prefix). */
   commandPrefix?: string;
+  /** match only when the host of `args.url` (a web tool) equals this exact host (a per-domain "always allow"). */
+  host?: string;
   /** optional finer match on the call's arguments */
   when?: (args: Record<string, unknown>) => boolean;
   reason?: string;
@@ -63,6 +65,18 @@ function ruleMatches(rule: PermissionRule, req: PermissionRequest): boolean {
     // → fall through to ask / the deny floor. Parser-free.
     if (/[;&|<>`\n\r]|\$\(/.test(cmd)) return false;
     if (cmd !== rule.commandPrefix && !cmd.startsWith(rule.commandPrefix + " ")) return false;
+  }
+  if (rule.host !== undefined) {
+    // Per-domain "always allow" for a web tool: exact host of args.url. Malformed / missing url → no match → the call
+    // falls through to the ask rule (fail-safe: a remembered host can never wrongly auto-allow a different/invalid host).
+    const raw = typeof req.args.url === "string" ? req.args.url : "";
+    let host: string;
+    try {
+      host = new URL(raw).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+    if (host !== rule.host.toLowerCase()) return false;
   }
   if (rule.when && !rule.when(req.args)) return false;
   return true;
@@ -317,8 +331,8 @@ export class PermissionEngine {
     // 1d. plan mode is read-only PLANNING: no local changes AND no network egress. Deny web_fetch here — BEFORE the ask
     // rules (step 4) — so a seeded "ask" rule (added under --web) can't turn planning into an outbound fetch. Local
     // read-only tools still auto-allow further down; other mutating tools still hit the plan deny at step 5.
-    if (this.cfg.mode === "plan" && req.toolName === "web_fetch") {
-      return { decision: "deny", reason: "plan mode is read-only — no web fetches while planning" };
+    if (this.cfg.mode === "plan" && (req.toolName === "web_fetch" || req.toolName === "web_search")) {
+      return { decision: "deny", reason: "plan mode is read-only — no web access while planning" };
     }
     // 2. bypass: allow everything that wasn't explicitly denied.
     if (this.cfg.mode === "bypass") {

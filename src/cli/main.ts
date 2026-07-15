@@ -12,13 +12,13 @@ import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { clientFor } from "../model/clientFactory.ts";
 import { CompatClient } from "../model/compatClient.ts";
-import { createFullRegistry, powershellTool, ReadState, runShell as runShellCapture, sandboxPrefix, probeSandboxWrapper, type ToolContext } from "../tools/tools.ts";
+import { createFullRegistry, powershellTool, ReadState, runShell as runShellCapture, sandboxPrefix, probeSandboxWrapper, type ToolContext, type Tool } from "../tools/tools.ts";
 import { createDefaultPermissions, isPermissionMode, PERMISSION_MODES, type PermissionMode, type PermissionRule } from "../permissions/permissions.ts";
 import { loadPermissionRules, rememberAllowRule } from "../permissions/permissionsStore.ts";
 import { runAgent, type AgentEvent, type AskInfo } from "../agent/agent.ts";
 import { formatVerifyFailure, verifyOutcome, VERIFY_MAX_ATTEMPTS, VERIFY_TIMEOUT_MS } from "../agent/verify.ts";
 import { WebOrigins } from "../web/origins.ts";
-import { createWebFetchTool } from "../web/webTools.ts";
+import { createWebFetchTool, createWebSearchTool } from "../web/webTools.ts";
 import { sanitizeInvisible } from "../web/safety.ts";
 import { resolveModel, resolveModelTag, resolveWorkerModelTag, resolveRouting, fileRegistryModels, getModels, OLLAMA_BASE_URL } from "../model/config.ts";
 import { preflight, remotePreflight, formatPreflight, checkMemoryHeadroom } from "../cli/preflight.ts";
@@ -205,8 +205,11 @@ async function main(): Promise<void> {
   if (process.platform === "win32") registry.register(powershellTool);
   // M11: opt-in web_fetch (off by default). URL-origin state persists across the session (seen URLs + per-turn budget).
   const webOrigins = new WebOrigins();
+  // Build both web tools ONCE (sharing one WebOrigins) so the SAME instances — and thus one origin/budget/host state —
+  // can be handed to subagents too (orchestrator deps below).
+  const webTools: Tool[] = args.web ? [createWebFetchTool({ origins: webOrigins }), createWebSearchTool({ origins: webOrigins })] : [];
   if (args.web) {
-    registry.register(createWebFetchTool({ origins: webOrigins }));
+    for (const t of webTools) registry.register(t);
     // Trifecta warning: web (untrusted content) + the always-registered shell/file tools (consequential actions) = all
     // three lethal-trifecta legs are live. web_fetch is permission-gated + can only fetch URLs already in the
     // conversation, but the strongest isolation is containment.
@@ -229,7 +232,10 @@ async function main(): Promise<void> {
   // among links is the exfil channel; the URL-showing ask is the backstop). An ask rule (step 4) fires in
   // acceptEdits/default but NOT bypass (which returns at step 2), matching bypass's "allow everything" opt-in.
   const webAsk: PermissionRule[] = args.web
-    ? [{ tool: "web_fetch", decision: "ask", reason: "web_fetch reaches the network — confirm the URL (untrusted egress)" }]
+    ? [
+        { tool: "web_fetch", decision: "ask", reason: "web_fetch reaches the network — confirm the website (untrusted egress)" },
+        { tool: "web_search", decision: "ask", reason: "web_search reaches the network — confirm the search backend (untrusted egress)" },
+      ]
     : [];
   const permissions = createDefaultPermissions(startMode, webAsk);
   const ctx: ToolContext = { cwd: process.cwd(), readState: new ReadState() };
@@ -417,7 +423,7 @@ async function main(): Promise<void> {
 
   // Grow the auto-allow set from THIS PROJECT's "always allow" history (per-project; after any --resume has set
   // ctx.cwd to the session's project above, and after the migration above) — persisted, never global.
-  for (const r of loadPermissionRules(ctx.cwd)) permissions.addAllowRule(r);
+  for (const r of loadPermissionRules(ctx.cwd, session.id)) permissions.addAllowRule(r);
 
   // Cached workspace file list for @-mentions / @-path Tab-completion (lazy; one scan per session).
   let fileCache: string[] | null = null;
@@ -514,6 +520,15 @@ async function main(): Promise<void> {
       releaseTurn();
     }
   };
+  // The exact host of a web_fetch ask (for the per-domain "Always allow <host>" grant + label). "" if not web_fetch/bad url.
+  const webHostOf = (info: AskInfo): string => {
+    if (info.toolName !== "web_fetch") return "";
+    try {
+      return new URL(typeof info.args.url === "string" ? info.args.url : "").hostname.toLowerCase();
+    } catch {
+      return "";
+    }
+  };
   const promptOne = async (info: AskInfo): Promise<boolean> => {
     // Awaiting-input notification: if the permission prompt sits unanswered for 6s, the user has stepped away —
     // notify immediately (the "agent needs your assistance" moment). Cleared the instant they answer.
@@ -526,14 +541,18 @@ async function main(): Promise<void> {
       if (richInput && keySource && screenImpl) {
         const preview = typeof info.args.command === "string" ? info.args.command
           : typeof info.args.url === "string" ? sanitizeInvisible(info.args.url) // web_fetch: show the (spoof-sanitized) URL
+          : typeof info.args.query === "string" ? `search: ${sanitizeInvisible(info.args.query)}` // web_search: show the query
           : undefined;
-        choice = await permissionPrompt({ keys: keySource, screen: screenImpl, theme }, { toolName: info.toolName, reason: info.reason, preview, effect: info.effect });
+        const host = webHostOf(info);
+        const alwaysLabel = host ? `Always allow ${host}` : info.toolName === "web_search" ? "Always allow this search backend" : undefined;
+        choice = await permissionPrompt({ keys: keySource, screen: screenImpl, theme }, { toolName: info.toolName, reason: info.reason, preview, effect: info.effect, alwaysLabel });
       } else {
         // Plain path: for a destructive command show the effect + drop "a = always" (it is never remembered).
         if (info.effect) console.log(theme.error(`  ⚠ ${info.effect.headline}`) + theme.dim(`  — ${info.effect.result}`));
         // Show the command about to run on its own line (fall back to the args for non-shell tools) — not a JSON dump.
         const cmdPreview = typeof info.args.command === "string" ? info.args.command
           : typeof info.args.url === "string" ? sanitizeInvisible(info.args.url)
+          : typeof info.args.query === "string" ? `search: ${sanitizeInvisible(info.args.query)}`
           : JSON.stringify(info.args);
         console.log(theme.bold("$ ") + cmdPreview);
         const opts = info.confirmEveryTime ? "y = once · N = no" : "y = once · a = always · N = no";
@@ -546,13 +565,27 @@ async function main(): Promise<void> {
     }
     if (choice === "deny") return false;
     if (choice === "always" && !info.confirmEveryTime) {
-      // "Always allow" remembers a shell COMMAND (prefix) — grows the auto-allow set without code edits.
-      // NEVER for a destructive command (info.confirmEveryTime): the guard must ask every single time.
-      const cmd = typeof info.args.command === "string" ? info.args.command.trim() : "";
-      if (cmd && (info.toolName === "bash" || info.toolName === "powershell")) {
-        permissions.addAllowRule({ tool: info.toolName, decision: "allow", commandPrefix: cmd, reason: "remembered (always allow)" });
-        rememberAllowRule(info.toolName, cmd, ctx.cwd);
-        console.log(`  (remembered — will auto-allow ${info.toolName} commands starting with "${cmd}")`);
+      // "Always allow" grows the auto-allow set without code edits. NEVER for a destructive command (confirmEveryTime).
+      // Shell → a command PREFIX (cross-session). A web tool → a per-DOMAIN host (web_fetch) or the one backend
+      // (web_search), scoped to THIS session (tagged with session.id) so a new session re-asks.
+      if (info.toolName === "bash" || info.toolName === "powershell") {
+        const cmd = typeof info.args.command === "string" ? info.args.command.trim() : "";
+        if (cmd) {
+          permissions.addAllowRule({ tool: info.toolName, decision: "allow", commandPrefix: cmd, reason: "remembered (always allow)" });
+          rememberAllowRule({ tool: info.toolName, commandPrefix: cmd, session: session.id }, ctx.cwd);
+          console.log(`  (remembered — will auto-allow ${info.toolName} commands starting with "${cmd}")`);
+        }
+      } else if (info.toolName === "web_fetch") {
+        const host = webHostOf(info);
+        if (host) {
+          permissions.addAllowRule({ tool: "web_fetch", decision: "allow", host, reason: "remembered (always allow host)" });
+          rememberAllowRule({ tool: "web_fetch", host, session: session.id }, ctx.cwd);
+          console.log(`  (remembered for this session — will auto-allow web access to ${host})`);
+        }
+      } else if (info.toolName === "web_search") {
+        permissions.addAllowRule({ tool: "web_search", decision: "allow", reason: "remembered (always allow)" });
+        rememberAllowRule({ tool: "web_search", session: session.id }, ctx.cwd);
+        console.log("  (remembered for this session — will auto-allow web_search)");
       }
     }
     return true;
@@ -1258,6 +1291,7 @@ async function main(): Promise<void> {
               onAsk,
               onEvent: onEventScoped,
               maxWorkerTurns: 10,
+              webTools, // --web: share the SAME web tools (+ WebOrigins) with workers; [] when --web is off
               projectRules, // A8: a trusted project's rules apply in multi-agent mode too
               signal: ac.signal,
             },
@@ -1480,9 +1514,9 @@ async function main(): Promise<void> {
           return true;
         }
         case "perms": {
-          const rules = loadPermissionRules(ctx.cwd);
+          const rules = loadPermissionRules(ctx.cwd, session.id); // session.id → also show THIS session's web-domain grants
           if (rules.length === 0) console.log("no remembered 'always allow' rules yet (press 'a' at a permission prompt to add one).");
-          else for (const r of rules) console.log(`  ${r.tool}: ${r.commandPrefix}`);
+          else for (const r of rules) console.log(`  ${r.tool}: ${r.host ?? r.commandPrefix ?? "(any)"}`);
           return true;
         }
         case "models": {

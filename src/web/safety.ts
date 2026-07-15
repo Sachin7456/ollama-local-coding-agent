@@ -99,7 +99,7 @@ export function scanSecret(rawUrl: string): SecretScan {
 // after tag-strip via an `&amp;lt;/tool_output&amp;gt;` double-encoding) would let the page close the block early and
 // present forged trusted-looking instructions. Neutralize both markers before wrapping; the unpredictable per-fetch
 // nonce on the real fence then makes the close unforgeable even if a variant slips the replace.
-function defangFences(text: string): string {
+export function defangFences(text: string): string {
   return text
     .replace(/\[(\s*(?:END\s+)?UNTRUSTED\s+WEB\s+CONTENT)/gi, "($1") // drop the opening bracket → no longer reads as a fence
     .replace(/<\s*\/\s*tool_output\b[^>]*>/gi, "&lt;/tool_output&gt;"); // incl. an attribute-carrying close </tool_output x>

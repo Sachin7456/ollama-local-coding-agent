@@ -21,12 +21,13 @@ export interface PermPromptInfo {
   reason?: string;
   preview?: string; // e.g. the bash command, or a diff, shown above the choices
   effect?: DestructiveEffect; // set → DESTRUCTIVE: render the effect box, no "Always allow", Deny is the default
+  alwaysLabel?: string; // override the "Always allow" wording (e.g. "Always allow example.com" for a web tool)
 }
 
 export function permissionPrompt(deps: PermPromptDeps, info: PermPromptInfo): Promise<PermChoice> {
   const { keys, screen, theme } = deps;
   return new Promise<PermChoice>((resolve) => {
-    let state = list.makeList(permissionChoices(info.toolName, { allowAlways: !info.effect }));
+    let state = list.makeList(permissionChoices(info.toolName, { allowAlways: !info.effect, alwaysLabel: info.alwaysLabel }));
     let lastRows = 0;
 
     const build = (): string => {

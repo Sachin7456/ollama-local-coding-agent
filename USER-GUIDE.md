@@ -294,6 +294,8 @@ Copy `.env.example` to `.env` and set any of these (the full list with defaults 
 | `QWEN_HARNESS_NO_SUGGEST=1` | turn off the next-step suggestions |
 | `QWEN_HARNESS_SANDBOX="<cmd>"` | run every bash command inside a sandbox wrapper (Linux/macOS) |
 | `QWEN_HARNESS_WEB_ALLOW_LOOPBACK=1` | with `--web`, permit fetching a **loopback** dev server (`127.0.0.1`/`::1`); private-network + cloud-metadata addresses stay blocked |
+| `QWEN_HARNESS_SEARCH_URL` + `QWEN_HARNESS_SEARCH_KEY` | with `--web`, enable `web_search` against a **Tavily-compatible** endpoint (`{results:[{title,url,content}]}`) using your API key (free tier at tavily.com); no provider bundled |
+| `QWEN_HARNESS_SEARCH_MODE=searxng` | use a **SearXNG** backend instead (keyless): `web_search` does a `GET ?q=&format=json` against `QWEN_HARNESS_SEARCH_URL` — self-host SearXNG for reliability (public instances rate-limit/disable the JSON API) |
 | `QWEN_HARNESS_DIR=<path>` | where sessions + memory live (default `~/.qwen-harness`) |
 | `NO_COLOR=1` | disable all colors |
 
@@ -434,12 +436,26 @@ URL and returns its readable text. It is built to be cautious:
 - **Only URLs already in the conversation.** It can fetch a link you typed or one found on a page it already
   fetched — it **cannot** fetch a URL it made up. This blocks the classic "encode a secret into a URL and
   fetch it out" exfiltration.
-- **Asks every time** (showing the URL) — even in `acceptEdits` mode; only `--mode bypass` skips the ask.
+- **Asks per website** (showing the URL). The **first** time it visits a host you get a prompt with three
+  choices — **Once** (allow this time), **Always** (don't ask again for that site **this session**), or **No**.
+  "Always" is remembered only for the current session (a new session asks again). This holds for subagents too.
+  It still asks in `acceptEdits` mode; only `--mode bypass` skips the ask.
 - **Blocks internal targets** (SSRF): loopback, private networks, and cloud-metadata addresses are refused;
   it resolves the host and pins that address so a name can't rebind to an internal one mid-fetch.
 - **Treats every page as untrusted data**, not instructions, and strips hidden/invisible characters.
 - To fetch a **local dev server**, add `QWEN_HARNESS_WEB_ALLOW_LOOPBACK=1` (loopback only; private/metadata
   stay blocked).
+
+**Web search (`web_search`).** With `--web`, the agent can also *search* the web to discover pages, then
+`web_fetch` a result. It needs a search backend **you** configure (no provider is bundled) — two options:
+- **Tavily** (recommended, reliable): a free tier at [tavily.com](https://tavily.com) (~1000 searches/mo). Set
+  `QWEN_HARNESS_SEARCH_URL=https://api.tavily.com/search` and `QWEN_HARNESS_SEARCH_KEY=<your key>`.
+- **SearXNG** (keyless): set `QWEN_HARNESS_SEARCH_MODE=searxng` and `QWEN_HARNESS_SEARCH_URL=https://<host>/search`.
+  Public instances mostly block anonymous JSON, so **self-host** one for this to work reliably.
+
+Your **query is sent to that provider**, so the harness refuses a query that looks like it carries a secret;
+results are treated as untrusted data (invisible chars stripped, fences defanged), and fetching a result URL
+still asks per website. Unconfigured → the tool says so.
 
 > With `--web` on **alongside** the shell/file tools, a poisoned page could in principle try to drive an
 > action — the "lethal trifecta." The harness prints a startup warning; for the strongest isolation, run

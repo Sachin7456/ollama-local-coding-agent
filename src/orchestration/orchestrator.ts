@@ -53,6 +53,9 @@ export interface OrchestratorDeps {
   /** scoped event observer: scope is "orchestrator" or "worker#N" */
   onEvent?: (scope: string, ev: AgentEvent) => void;
   maxWorkerTurns?: number;
+  /** Opt-in web tools (--web) to also register on each worker, bound to the SHARED WebOrigins (so origin/budget/
+   * per-domain-allow state is consistent across the orchestrator + all workers). Empty/undefined = workers have no web. */
+  webTools?: Tool[];
   /** A8: trusted per-project rules block folded into the orchestrator + worker system prompts ("" / undefined = none). */
   projectRules?: string;
   /** abort the orchestrator AND all workers' in-flight requests (Ctrl+C / exit) */
@@ -93,6 +96,7 @@ export function makeSpawnAgentsTool(deps: OrchestratorDeps): Tool {
           // Each worker: worker model, full tools MINUS spawn (no recursion),
           // isolated read-state, but the SAME shared gate + workspace cwd.
           const subRegistry = createFullRegistry();
+          for (const t of deps.webTools ?? []) subRegistry.register(t); // share the web tools (+ their WebOrigins) with workers
           const subCtx: ToolContext = { cwd: deps.ctx.cwd, readState: new ReadState() };
           let res: AgentResult;
           try {
