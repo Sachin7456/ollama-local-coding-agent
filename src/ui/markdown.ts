@@ -4,7 +4,7 @@
 // markers are simply stripped (cleaner plain text).
 
 import { type Theme, makeTheme } from "./theme.ts";
-import { wrap } from "./width.ts";
+import { wrap, stringWidth } from "./width.ts";
 import { highlightLine, langSpec } from "./highlight.ts";
 import { linkifyMarkdown } from "./osc8.ts";
 import { parseMdTable, renderMdTable } from "./mdTable.ts";
@@ -30,7 +30,7 @@ export function renderMarkdown(md: string, theme: Theme = makeTheme(false), cols
   let inFence = false;
   let fenceLang = "";
   let diagramBuf: string[] = []; // buffers a diagram fence's body until it closes
-  const src = md.split("\n");
+  const src = md.split(/\r\n|\r|\n/); // tolerate CRLF / lone CR — a retained \r would break every block regex (`$`)
   for (let li = 0; li < src.length; li++) {
     const line = src[li];
     if (!inFence) {
@@ -69,7 +69,11 @@ export function renderMarkdown(md: string, theme: Theme = makeTheme(false), cols
     }
     const h = /^(#{1,6})\s+(.*)$/.exec(line);
     if (h) {
-      out.push(theme.accent(renderInline(h[2], theme, links)));
+      const text = renderInline(h[2], theme, links);
+      out.push(theme.accent(text));
+      // top levels (#/##/###) get a dim underline rule so sections read as structured; deeper levels stay plain so a
+      // heading-heavy answer doesn't turn into a wall of rules. Rule width = the heading's display width, clamped.
+      if (h[1].length <= 3) out.push(theme.dim("─".repeat(Math.max(1, Math.min(stringWidth(text), cols)))));
       continue;
     }
     const q = /^>\s?(.*)$/.exec(line);
@@ -79,7 +83,9 @@ export function renderMarkdown(md: string, theme: Theme = makeTheme(false), cols
     }
     const b = /^(\s*)[-*]\s+(.*)$/.exec(line);
     if (b) {
-      out.push(`${b[1]}${theme.accent("•")} ${renderInline(b[2], theme, links)}`);
+      const depth = Math.floor(b[1].replace(/\t/g, "  ").length / 2); // ~2 spaces (or a tab) per nesting level → a tiered glyph
+      const glyph = depth <= 0 ? "•" : depth === 1 ? "◦" : "–";
+      out.push(`${b[1]}${theme.accent(glyph)} ${renderInline(b[2], theme, links)}`);
       continue;
     }
     const n = /^(\s*)(\d+)\.\s+(.*)$/.exec(line);

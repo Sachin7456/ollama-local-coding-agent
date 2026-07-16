@@ -55,6 +55,8 @@ import { searchTranscript } from "../ui/transcriptSearch.ts";
 import { permissionPrompt } from "../ui/permissionPrompt.ts";
 import type { PermChoice } from "../ui/permissionDialog.ts";
 import { renderEvent, renderEventJson, colorizeTodoLines, toolCallLabel, compactToolLine, renderPlanBox, renderCompactionBox, parseChangeHeaders, renderTurnChanges } from "../ui/render.ts";
+import { renderMarkdown } from "../ui/markdown.ts";
+import { takeCompleteBlocks } from "../ui/streamMarkdown.ts";
 import { latestTodoList } from "../ui/todo.ts";
 import { summarizeToolRun, foldsIntoSummary, isShellTool, isShellSuccess, shellResultSummary } from "../ui/toolSummary.ts";
 import { listFiles } from "../ui/fileMentions.ts";
@@ -893,7 +895,7 @@ async function main(): Promise<void> {
     activeFooter = footer; // so the SIGINT handler routes its message through the footer instead of over it
     // Live subagent panel (multi mode): worker#N → its task + running-token count + done flag. Fresh each turn.
     const agentPanel = new Map<string, { task: string; tokens: number; done: boolean }>();
-    let tokenBuf = "";
+    let answerBuf = ""; // the streamed answer, buffered until a markdown block is WHOLE, then rendered + committed
     // Seed from the LAST todo_write ONLY when this task is a CONTINUATION — a resumed tapped-out session
     // (session.meta.resume set) or a /GoOn (lastStopReason still a tap-out here) — so the checklist re-pins with its
     // state. A fresh ask after a clean completion stays blank (no stale checklist from an unrelated prior task).
@@ -989,13 +991,24 @@ async function main(): Promise<void> {
         footer.set(lines);
       }
     };
-    const flushTokens = (): void => {
-      if (!footer) return;
-      let nl: number;
-      while ((nl = tokenBuf.indexOf("\n")) >= 0) {
-        footer.commit(tokenBuf.slice(0, nl));
-        tokenBuf = tokenBuf.slice(nl + 1);
-      }
+    // The streamed answer is rendered as markdown, but a block can only be rendered once it is WHOLE (a table needs
+    // every row; a fence needs its body) and committed scrollback can't be un-drawn — so buffer into `answerBuf`,
+    // render + commit each COMPLETE block as its terminating blank line arrives, and hold the open remainder. The
+    // model still receives the raw text (display-only), so /copy + context are unaffected.
+    const emitBlock = (block: string): void => {
+      const rendered = "\n" + renderMarkdown(block, theme, cols()); // leading blank separates blocks (matches renderEvent)
+      if (footer && !footerFrozen) footer.commit(rendered + "\n"); // commit(x+"\n") == console.log(x): identical spacing
+      else { clearSpin(); console.log(rendered); }
+    };
+    const drainBlocks = (): void => { // onToken: commit every COMPLETE block, keep the still-open remainder buffered
+      const { blocks, rest } = takeCompleteBlocks(answerBuf);
+      for (const b of blocks) emitBlock(b);
+      answerBuf = rest;
+    };
+    const flushAnswer = (): void => { // before a non-text event / at stream end: also render the final open block
+      drainBlocks();
+      if (answerBuf.trim()) emitBlock(answerBuf);
+      answerBuf = "";
     };
     const onEventSingle = (e: AgentEvent): void => {
       lastActivityAt = Date.now(); // events are activity — reset the stall clock
@@ -1018,10 +1031,13 @@ async function main(): Promise<void> {
         return;
       }
       if (e.type === "context" && quiet()) return;
-      if (footer && tokenBuf) {
-        footer.commit(tokenBuf); // flush any partial streamed line before this event
-        tokenBuf = "";
-      }
+      // An assistant event that CARRIES TOOL CALLS marks the end of a complete pre-tool segment (the model finished its
+      // narration before calling the tool) → flush the tail so that narration renders in order, ABOVE the tool result,
+      // instead of jamming onto the post-tool text. For every OTHER event — a plain final-answer assistant event (whose
+      // last chunk can still be in flight), or a usage/context event (which can fire mid-token) — commit only COMPLETE
+      // blocks; the open tail waits for the true stream end, so a word is never split across two commits.
+      if (e.type === "assistant" && e.toolCalls.length > 0) flushAnswer();
+      else drainBlocks();
       // Pinned mode: the context-fullness meter lives in the FOOTER status line (ctx%), so don't also spam a
       // "context ████ 67%" bar into the transcript on every event (pct was already updated above).
       if (footer && e.type === "context") {
@@ -1273,18 +1289,11 @@ async function main(): Promise<void> {
               if (thinkFilter.thinking !== wasThinking && footer) drawFooterSpinner(); // toggle the 💭 indicator
               if (!c) return; // this chunk was all reasoning
               if (afterTools) {
-                afterTools = false; // blank line between the tool steps and the streamed answer
+                afterTools = false; // the tool-run summary commits just above the answer's first block
                 flushToolRun(); // commit the "read N files · …" summary above the streamed answer
-                if (footer) tokenBuf += "\n";
-                else process.stdout.write("\n");
               }
-              if (footer) {
-                tokenBuf += c;
-                flushTokens(); // commit whole streamed lines above the footer
-              } else {
-                clearSpin();
-                process.stdout.write(c);
-              }
+              answerBuf += c;
+              drainBlocks(); // render + commit each complete markdown block; the open block stays buffered
             },
             onEvent: onEventSingle,
             maxTurns,
@@ -1296,11 +1305,9 @@ async function main(): Promise<void> {
       // Flush any tail the reasoning filter was holding (a partial tag that turned out to be plain text), and record
       // how much reasoning the model spent this turn so the done-line can note it.
       const thinkTail = thinkFilter.flush();
-      if (thinkTail) {
-        if (footer) tokenBuf += thinkTail;
-        else process.stdout.write(thinkTail);
-      }
+      if (thinkTail) answerBuf += thinkTail;
       flushToolRun(); // turn ended with tools but no streamed answer (rare) → emit the pending summary now
+      flushAnswer(); // render + commit the final (possibly unterminated) answer block — a table/fence with no trailing blank
       lastReasoningTokens = reasoningTokens(thinkFilter.reasoningChars);
       history = res.messages; // carry the conversation forward (and it's persisted)
       lastStopReason = res.stopReason; // /GoOn checks this to offer a continuation after a tap-out
@@ -1356,11 +1363,8 @@ async function main(): Promise<void> {
       clearSpin();
       if (footerInterval) clearInterval(footerInterval);
       liveActivity.length = 0; // any tool still "in flight" at turn end (abort/error) leaves no ghost in the footer
+      flushAnswer(); // safety net: render any residual answer text (normally already flushed at stream end)
       if (footer) {
-        if (tokenBuf) {
-          footer.commit(tokenBuf);
-          tokenBuf = "";
-        }
         // the checklist lived ONLY in the footer and vanishes with it — the model's final summary already recaps
         // what was done, so re-committing the list into the transcript is just clutter (user feedback).
         footer.clear(); // remove the footer; the plain composer takes over for the next prompt
