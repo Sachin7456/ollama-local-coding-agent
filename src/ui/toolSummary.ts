@@ -1,6 +1,6 @@
-// toolSummary — PURE: collapse a run of consecutive "silent" tool calls (a file read, a memory recall/write — tools
-// whose per-call transcript line carried no detail beyond "did X") into ONE compact line:
-//   "read 3 files · recalled 1 memory · wrote 2 memories"
+// toolSummary — PURE: collapse a run of consecutive "silent" tool calls (a file read, a memory recall/write, a web
+// search/fetch — tools whose per-call transcript line carried no detail beyond "did X") into ONE compact line:
+//   "read 3 files · recalled 1 memory · wrote 2 memories · ran 2 web searches · fetched 1 page"
 // Tools that carry real detail — a write/edit DIFF, a grep/bash OUTPUT, an error, the todo/plan boxes — are NOT
 // aggregated; the caller keeps rendering those in full. SRP: counting + phrasing, no I/O. Extend by adding a CATS
 // entry (open/closed) — the wiring picks up new aggregatable tools automatically.
@@ -19,6 +19,8 @@ const CATS: Record<string, Category> = {
   read_file: { verb: "read", one: "file", many: "files" },
   recall: { verb: "recalled", one: "memory", many: "memories" },
   remember: { verb: "wrote", one: "memory", many: "memories" },
+  web_search: { verb: "ran", one: "web search", many: "web searches" },
+  web_fetch: { verb: "fetched", one: "page", many: "pages" },
 };
 
 /** True if this tool CAN aggregate (by name). Whether a specific RESULT folds also depends on its content — use
@@ -38,6 +40,11 @@ export function isAggregatableTool(tool: string): boolean {
 export function foldsIntoSummary(tool: string, content: string): boolean {
   if (!isAggregatableTool(tool)) return false;
   const c = content.trimStart();
+  // Web tools fail often and in many shapes (`web_search failed:`, `Redirected off-site…`, `No web results…`,
+  // `…is not configured`, `Refused:`) — so INVERT the default: fold ONLY the known SUCCESS shape, and every other
+  // outcome keeps its own visible line (the user must see a dead search backend, never a folded "ran 1 web search").
+  if (tool === "web_search") return c.startsWith("Web search results for");
+  if (tool === "web_fetch") return c.includes("[UNTRUSTED WEB CONTENT"); // wrapUntrusted marker (also the [note:…]-prefixed success)
   if (/^(Error|Refused)\b/i.test(c)) return false; // failures + secret-guard refusals stay visible
   if (tool === "recall" && /^No\b/i.test(c)) return false; // "No facts remembered yet" / "No … match" → show it
   return true;

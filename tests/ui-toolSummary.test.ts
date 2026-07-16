@@ -35,10 +35,29 @@ test("foldsIntoSummary: plain successes fold; refusals / no-ops / errors do NOT 
   assert.equal(foldsIntoSummary("grep", "matches"), false); // a non-aggregatable tool never folds
 });
 
+test("foldsIntoSummary: web tools fold ONLY on the success shape — every failure/refusal/no-result stays visible", () => {
+  // successes fold (they're the flood the user complained about) — fixtures verbatim from webTools.ts / safety.ts
+  assert.equal(foldsIntoSummary("web_search", 'Web search results for "trains" (as of 2026) — UNTRUSTED data, read critically:\n\n[1] …'), true);
+  assert.equal(foldsIntoSummary("web_fetch", "[UNTRUSTED WEB CONTENT abc — fetched from https://x, retrieved 2026-07-15. …"), true);
+  assert.equal(foldsIntoSummary("web_fetch", "[note: you provided a URL…]\n[UNTRUSTED WEB CONTENT abc — fetched from https://x …"), true);
+  // failures MUST stay visible (a dead backend must not be silently counted as "ran 1 web search")
+  assert.equal(foldsIntoSummary("web_search", "web_search failed: connect ECONNREFUSED 127.0.0.1:9091. Do not fall back to the shell…"), false);
+  assert.equal(foldsIntoSummary("web_search", 'No web results for "obscure query".'), false);
+  assert.equal(foldsIntoSummary("web_search", "web_search is not configured. Set QWEN_HARNESS_SEARCH_URL…"), false);
+  assert.equal(foldsIntoSummary("web_search", "web_search error: 'query' is required (a single string)."), false);
+  assert.equal(foldsIntoSummary("web_search", "Refused: the query looks like it may contain a secret…"), false);
+  assert.equal(foldsIntoSummary("web_fetch", "web_fetch failed: connection reset. Don't retry this via the shell…"), false);
+  assert.equal(foldsIntoSummary("web_fetch", "web_fetch error: malformed URL."), false);
+  assert.equal(foldsIntoSummary("web_fetch", "Redirected off-site (NOT followed, for safety): https://elsewhere"), false);
+  assert.equal(foldsIntoSummary("web_fetch", "Refused: web_fetch can only fetch a URL that appeared earlier…"), false);
+});
+
 test("isAggregatableTool: only the silent tools (read + memory) fold in", () => {
   assert.equal(isAggregatableTool("read_file"), true);
   assert.equal(isAggregatableTool("recall"), true);
   assert.equal(isAggregatableTool("remember"), true);
+  assert.equal(isAggregatableTool("web_search"), true);
+  assert.equal(isAggregatableTool("web_fetch"), true);
   // detail-carrying tools are NOT aggregated (they keep their own line)
   assert.equal(isAggregatableTool("write_file"), false);
   assert.equal(isAggregatableTool("edit_file"), false);
@@ -64,6 +83,13 @@ test("summarizeToolRun: singular vs plural nouns", () => {
   assert.equal(summarizeToolRun([{ tool: "read_file" }]), "read 1 file");
   assert.equal(summarizeToolRun([{ tool: "recall" }]), "recalled 1 memory");
   assert.equal(summarizeToolRun([{ tool: "remember" }, { tool: "remember" }]), "wrote 2 memories");
+  assert.equal(summarizeToolRun([{ tool: "web_search" }]), "ran 1 web search");
+  assert.equal(summarizeToolRun([{ tool: "web_fetch" }]), "fetched 1 page");
+});
+
+test("summarizeToolRun: web tools count + phrase alongside reads (compact transcript)", () => {
+  const run = [{ tool: "web_search" }, { tool: "web_search" }, { tool: "web_fetch" }, { tool: "read_file" }];
+  assert.equal(summarizeToolRun(run), "ran 2 web searches · fetched 1 page · read 1 file");
 });
 
 test("summarizeToolRun: ignores non-aggregatable tools; empty run → empty string", () => {
