@@ -396,6 +396,14 @@ export class CompatClient implements ModelClient {
       // the buffered bytes (NO second billed request); only garbage / an error envelope falls through to a fresh call.
       return this.salvageBufferedJson(buffer, onDelta) ?? (await this.nonStreamingFallback(opts, onDelta));
     }
+    if (promptTokens === 0 && evalTokens === 0) {
+      // The provider never sent a usage chunk (some /v1 gateways ignore stream_options.include_usage). Zero would be
+      // WORSE than an estimate: usedTokens drives the ctx% meter AND auto-compaction — a hard 0 means compaction never
+      // fires and a long chat silently overflows the window. Estimate at ~4 chars/token (same heuristic as the
+      // compaction sizer) — deliberately approximate; real provider usage always wins when present.
+      promptTokens = Math.ceil(JSON.stringify(opts.messages ?? []).length / 4);
+      evalTokens = Math.ceil(text.length / 4);
+    }
     return {
       text,
       toolCalls: asm.finalize(),

@@ -131,6 +131,16 @@ test("remotePreflight: reachable but model not listed → ok with a SOFT warning
   assert.match(r.warnings.join("\n"), /isn't in .*model list/);
 });
 
+test("remotePreflight: `x` and `x:latest` are the SAME model (Ollama-backed gateways) → no false warning", async () => {
+  // an Ollama-backed /v1 gateway lists "glm-4.7-flash:latest" while the config names "glm-4.7-flash" (and vice versa)
+  const bare = await remotePreflight([rtarget({ name: "glm-4.7-flash" })], async () => ["glm-4.7-flash:latest"], 1000);
+  assert.deepEqual(bare.warnings, [], "bare config name matches the :latest listing");
+  const tagged = await remotePreflight([rtarget({ name: "qwen3-coder:latest" })], async () => ["qwen3-coder"], 1000);
+  assert.deepEqual(tagged.warnings, [], ":latest config name matches the bare listing");
+  const miss = await remotePreflight([rtarget({ name: "glm-4.7-flash" })], async () => ["other:latest"], 1000);
+  assert.match(miss.warnings.join("\n"), /isn't in .*model list/, "a genuinely absent model still warns");
+});
+
 test("remotePreflight: an EMPTY list is not 'not found' (a provider may not advertise models)", async () => {
   const r = await remotePreflight([rtarget()], async () => [], 1000);
   assert.equal(r.ok, true);

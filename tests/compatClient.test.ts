@@ -257,6 +257,43 @@ test("a 200 + provider error envelope -> clear hard error, NOT retried", async (
   }
 });
 
+test("chatStream: a stream with NO usage chunk gets an ESTIMATE (never 0 — 0 would disable ctx% + auto-compaction)", async () => {
+  // some /v1 gateways ignore stream_options.include_usage — a hard 0 would freeze the context meter and auto-compaction
+  const sse = [
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "hello " } }] })}`,
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "world" } }] })}`,
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}`, // ← no usage field anywhere
+    "data: [DONE]",
+    "",
+  ].join("\n\n");
+  const srv = await mockServer(() => ({ text: sse }));
+  try {
+    const r = await new CompatClient(srv.url, undefined, FAST).chatStream({ model: MODEL, messages: [{ role: "user", content: "a prompt of some length" }] }, () => {});
+    assert.equal(r.text, "hello world");
+    assert.ok(r.usage.promptTokens > 0, "prompt tokens estimated, not 0");
+    assert.ok(r.usage.evalTokens > 0, "eval tokens estimated, not 0");
+    assert.equal(r.usage.evalTokens, Math.ceil("hello world".length / 4)); // ~4 chars/token on the produced text
+  } finally {
+    await srv.close();
+  }
+});
+
+test("chatStream: a real usage chunk WINS over the estimate (exact provider numbers kept)", async () => {
+  const sse = [
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "hi" } }] })}`,
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 42, completion_tokens: 7 } })}`,
+    "data: [DONE]",
+    "",
+  ].join("\n\n");
+  const srv = await mockServer(() => ({ text: sse }));
+  try {
+    const r = await new CompatClient(srv.url, undefined, FAST).chatStream({ model: MODEL, messages: [{ role: "user", content: "x" }] }, () => {});
+    assert.deepEqual(r.usage, { promptTokens: 42, evalTokens: 7, totalTokens: 49 }); // provider numbers, not the estimate
+  } finally {
+    await srv.close();
+  }
+});
+
 test("chatStream salvages a non-SSE JSON body WITHOUT a second request (provider ignored stream)", async () => {
   let calls = 0;
   const srv = await mockServer(() => {

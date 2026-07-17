@@ -170,7 +170,10 @@ export async function remotePreflight(
     }
     try {
       const ids = await listModelsFor(t, AbortSignal.timeout(timeoutMs));
-      if (Array.isArray(ids) && ids.length > 0 && !ids.includes(t.name)) {
+      // Ollama-convention names: `x` and `x:latest` are the same model — an Ollama-backed /v1 gateway lists
+      // "glm-4.7-flash:latest" while the config says "glm-4.7-flash" (or vice versa). Don't warn on that pair.
+      const bare = (s: string): string => (s.endsWith(":latest") ? s.slice(0, -":latest".length) : s);
+      if (Array.isArray(ids) && ids.length > 0 && !ids.some((id) => id === t.name || bare(id) === bare(t.name))) {
         warnings.push(
           `Model "${t.name}" isn't in ${t.baseUrl}'s model list — the provider may not advertise it; it will be tried at call time.`,
         );
