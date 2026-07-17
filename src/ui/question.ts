@@ -67,14 +67,17 @@ export function runQuestion(deps: Deps, q: UserQuestion): Promise<string> {
         return parts.join("\n");
       }
       rows.forEach((label, i) => {
-        const isCursor = i === cursor;
+        // While TYPING a custom answer the input line below owns the caret — the "Something else" row goes dim so it
+        // can't read as a stuck placeholder above the text field.
+        const isCursor = i === cursor && mode !== "custom";
         const mark = multi ? (checked.has(i) ? theme.ok("[x] ") : "[ ] ") : isCursor ? theme.accent("❯ ") : "  ";
-        const text = isCursor ? theme.accent(label) : label;
+        const text = isCursor ? theme.accent(label) : mode === "custom" && i === cursor ? theme.dim(label) : label;
         const desc = i < options.length && q.options?.[i]?.description ? theme.dim(`  — ${q.options[i].description}`) : "";
         parts.push(`${multi ? (isCursor ? theme.accent("❯") : " ") + " " : ""}${mark}${text}${desc}`);
       });
       if (mode === "custom") {
-        parts.push(theme.accent("❯ ") + custom + theme.dim("  (typing custom answer — Enter adds it)"));
+        // the hint is a PLACEHOLDER — it shows only while the field is empty and vanishes at the first character
+        parts.push(theme.accent("❯ ") + (custom ? custom : theme.dim("(type your answer — Enter adds it, paste works)")));
       }
       parts.push(theme.dim(multi ? "↑/↓ move · Space toggle · Enter confirm · Esc cancel" : "↑/↓ move · Enter select · Esc cancel"));
       return parts.join("\n");
@@ -95,6 +98,7 @@ export function runQuestion(deps: Deps, q: UserQuestion): Promise<string> {
       if (done) return;
       done = true;
       unsub();
+      unsubPaste();
       keys.stop();
       if (lastRows > 0) {
         screen.up(lastRows - 1);
@@ -156,6 +160,13 @@ export function runQuestion(deps: Deps, q: UserQuestion): Promise<string> {
     };
 
     const unsub = keys.onKey(onKey);
+    // Paste lands via the bracketed-paste event, NOT per-key — without this handler a paste into the custom-answer
+    // field was silently dropped. One-line field → newlines flatten to spaces.
+    const unsubPaste = keys.onPaste((t) => {
+      if (done || mode !== "custom") return;
+      custom += t.replace(/\r/g, "").replace(/\n+/g, " ");
+      paint();
+    });
     keys.start();
     screen.hideCursor();
     paint();

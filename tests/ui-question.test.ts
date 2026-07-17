@@ -16,12 +16,14 @@ test("assembleAnswer: joins selected labels + a custom answer, trims + drops bla
 
 class FakeKeys implements KeySource {
   private hs = new Set<(k: Key) => void>();
+  private ps = new Set<(t: string) => void>();
   onKey(h: (k: Key) => void): () => void {
     this.hs.add(h);
     return () => this.hs.delete(h);
   }
-  onPaste(): () => void {
-    return () => {};
+  onPaste(h: (t: string) => void): () => void {
+    this.ps.add(h);
+    return () => this.ps.delete(h);
   }
   start(): void {}
   stop(): void {}
@@ -30,6 +32,9 @@ class FakeKeys implements KeySource {
   }
   type(s: string): void {
     for (const ch of s) this.emit({ sequence: ch });
+  }
+  paste(t: string): void {
+    for (const h of [...this.ps]) h(t);
   }
 }
 class FakeScreen implements Screen {
@@ -103,4 +108,39 @@ test("a question with NO options goes straight to free-text", async () => {
   d.keys.type("planner");
   d.keys.emit({ name: "return" });
   assert.equal(await p, "planner");
+});
+
+test("custom answer: PASTE works (was silently dropped) — newlines flatten to spaces in the one-line field", async () => {
+  const d = deps();
+  const p = runQuestion(d, { question: "DB?", options: [{ label: "PostgreSQL" }] });
+  d.keys.emit({ name: "down" }); //   → "✎ Something else"
+  d.keys.emit({ name: "return" }); // open the custom field
+  d.keys.paste("use mongodb local\r\ndb name qween-db"); // bracketed paste, multi-line
+  d.keys.type("!"); //                paste + typing compose
+  d.keys.emit({ name: "return" });
+  assert.equal(await p, "use mongodb local db name qween-db!");
+});
+
+test("custom answer: the placeholder hint vanishes at the FIRST character; the option row drops its ❯ while typing", async () => {
+  const d = deps();
+  const p = runQuestion(d, { question: "DB?", options: [{ label: "PostgreSQL" }] });
+  d.keys.emit({ name: "down" });
+  d.keys.emit({ name: "return" }); // custom mode, empty field → the hint placeholder shows
+  const emptyFrame = d.screen.out.slice(d.screen.out.lastIndexOf("╭")); // frames start at the question box corner
+  assert.ok(emptyFrame.includes("(type your answer"), "placeholder shown while the field is empty");
+  assert.ok(!emptyFrame.includes("❯ ✎ Something else"), "the option row loses the ❯ once typing owns the caret");
+  d.keys.type("m"); // first character → the placeholder must disappear
+  const typedFrame = d.screen.out.slice(d.screen.out.lastIndexOf("╭"));
+  assert.ok(!typedFrame.includes("(type your answer"), "placeholder GONE after the first character");
+  assert.ok(typedFrame.includes("❯ m"), "the typed text sits on the input line");
+  d.keys.emit({ name: "return" });
+  assert.equal(await p, "m");
+});
+
+test("paste BEFORE entering custom mode is ignored (choice list has no text field)", async () => {
+  const d = deps();
+  const p = runQuestion(d, { question: "DB?", options: [{ label: "A" }] });
+  d.keys.paste("stray paste");
+  d.keys.emit({ name: "return" }); // select the first option normally
+  assert.equal(await p, "A");
 });
