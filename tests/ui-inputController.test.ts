@@ -146,6 +146,67 @@ test("a large paste collapses to a placeholder and expands back on submit", asyn
   assert.deepEqual(await p, { kind: "submit", text: big }); // expanded on submit
 });
 
+test("recalling a big multi-line history entry COLLAPSES to a placeholder (no tall composer → no scrollback leak)", async () => {
+  // The bug: Up-recalling a tall multi-line entry rendered all N rows into the pinned composer, which then scrolled
+  // into scrollback and stranded as a fake committed turn. Fix: recall reuses the paste collapse. Here we assert the
+  // recall renders the 1-line placeholder (not the raw rows) and still submits the FULL text (expanded).
+  const big = Array.from({ length: 30 }, (_, i) => `BIGLINE${i + 1}`).join("\n");
+  const { p, screen } = run(
+    (k) => {
+      k.emit({ name: "up" }); // recall the big entry → must collapse, not render 30 rows
+      k.emit({ name: "return" }); // submit → expands back to the full text for the model
+    },
+    { history: [big] },
+  );
+  const res = await p;
+  assert.match(screen.out, /\[Pasted text #1 \+30 lines\]/); // recall rendered the placeholder, not the raw rows
+  assert.ok(!screen.out.includes("BIGLINE15"), "the raw middle rows were NOT painted into the composer");
+  assert.deepEqual(res, { kind: "submit", text: big }); // the full multi-line text still reaches the model on submit
+});
+
+test("editing a recalled big entry (damaging the placeholder) still submits the FULL text, never a broken token", async () => {
+  // F1 guard: recall → placeholder; a stray Backspace deletes the trailing "]" so expand() can't resolve it. Without
+  // the fallback the model would get the literal broken "[Pasted text #1 +30 lines" and lose the payload.
+  const big = Array.from({ length: 30 }, (_, i) => `BIGLINE${i + 1}`).join("\n");
+  const { p } = run(
+    (k) => {
+      k.emit({ name: "up" }); //        recall → "[Pasted text #1 +30 lines]"
+      k.emit({ name: "backspace" }); // damage it → "[Pasted text #1 +30 lines"
+      k.emit({ name: "return" });
+    },
+    { history: [big] },
+  );
+  const res = await p;
+  assert.equal(res.kind, "submit");
+  assert.ok(!res.text.includes("[Pasted text #"), "no broken placeholder fragment reaches the model");
+  assert.equal(res.text, big, "the full recalled text is preserved via the fallback, not silently dropped");
+});
+
+test("appending to a recalled big entry keeps the placeholder resolvable → full text + the appended edit submit", async () => {
+  const big = Array.from({ length: 30 }, (_, i) => `L${i + 1}`).join("\n");
+  const { p } = run(
+    (k) => {
+      k.emit({ name: "up" }); //  recall → placeholder (intact)
+      k.type(" MORE"); //         append after it
+      k.emit({ name: "return" });
+    },
+    { history: [big] },
+  );
+  assert.deepEqual(await p, { kind: "submit", text: big + " MORE" }); // intact placeholder expands; the append survives
+});
+
+test("recalling a SHORT history entry is unchanged (inline, no placeholder)", async () => {
+  const { p, screen } = run(
+    (k) => {
+      k.emit({ name: "up" });
+      k.emit({ name: "return" });
+    },
+    { history: ["a short prompt"] },
+  );
+  assert.ok(!screen.out.includes("[Pasted text"), "a short recall must NOT collapse");
+  assert.deepEqual(await p, { kind: "submit", text: "a short prompt" });
+});
+
 test("Esc-Esc clears a non-empty line; Ctrl+S stashes/unstashes; Ctrl+L repaints", async () => {
   const { p } = run((k) => {
     k.type("draft");

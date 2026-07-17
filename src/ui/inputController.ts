@@ -79,6 +79,8 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
     let footerLine = opts.footerLine; // mutable for the same reason — the bottom status also names the mode
     let lastCursorRow = 0; // 0-based row (from region top) the cursor was LEFT on after the previous paint
     const pasteStore = new PasteStore(); // bracketed pastes collapse to placeholders, expand on submit
+    const recallCache = new Map<string, string>(); // collapse a recalled entry ONCE → stable placeholder id, no per-keystroke churn
+    let lastBigRecall: string | null = null; //        raw text of the last COLLAPSED recall → fallback if its token gets damaged
     let unsubResize: () => void = () => {}; // torn down in finish() (assigned below once screen/keys are wired)
     let unsubMouse: () => void = () => {};
     let stash = ""; // Ctrl+S swaps the buffer with this slot (park a half-typed prompt, restore it later)
@@ -221,8 +223,15 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
         const echo = looksLikeSecret(ed.text) ? opts.prompt + maskSecrets(ed.text) : editor.renderInput(ed, opts.prompt);
         screen.write(echo + "\n");
       }
-      // expand any "[Pasted text #N]" placeholders back to their full content before handing the text off.
-      const out: InputOutcome = outcome.kind === "submit" ? { kind: "submit", text: pasteStore.expand(outcome.text) } : outcome;
+      // Expand any "[Pasted text #N]" placeholders back to their full content before handing the text off. If a big
+      // RECALL was collapsed and its placeholder token got edited/damaged (so expand can't resolve it), fall back to
+      // the raw recalled text — never hand off a broken "[Pasted text #…" fragment (that silently dropped the payload).
+      let out: InputOutcome = outcome;
+      if (outcome.kind === "submit") {
+        let text = pasteStore.expand(outcome.text);
+        if (lastBigRecall !== null && text.includes("[Pasted text #")) text = lastBigRecall;
+        out = { kind: "submit", text };
+      }
       resolve(out);
     };
 
@@ -239,16 +248,30 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
       } else if (overlay.type === "mention") overlay = { type: "none" };
     };
 
+    // A big multi-line (or long) recalled entry would make the pinned composer taller than the viewport; its top rows
+    // then scroll into scrollback, where the relative-cursor repaint (screen.up = CSI-A, clamped at the viewport top)
+    // can never erase them — they strand as a FAKE committed turn. Collapse it to the SAME placeholder a large paste
+    // uses so the composer stays one line; finish() expands it back on submit, so the full text still reaches the
+    // model. Short entries recall inline (pasteStore.add returns them raw), byte-identical to before.
+    const recallText = (entry: string): string => {
+      let insert = recallCache.get(entry);
+      if (insert === undefined) {
+        insert = pasteStore.add(entry).insert;
+        recallCache.set(entry, insert); // re-recalling the same entry (Up/Down) reuses this — no new store entry each time
+      }
+      lastBigRecall = insert === entry ? null : entry; // collapsed → remember the raw so a damaged token can fall back
+      return insert;
+    };
     const recallPrev = (): void => {
       if (!opts.history.length) return;
       if (histCursor === -1) draft = ed.text;
       histCursor = Math.min(histCursor + 1, opts.history.length - 1);
-      ed = editor.withText(opts.history[histCursor]);
+      ed = editor.withText(recallText(opts.history[histCursor]));
     };
     const recallNext = (): void => {
       if (histCursor < 0) return;
       histCursor -= 1;
-      ed = editor.withText(histCursor === -1 ? draft : opts.history[histCursor]);
+      ed = editor.withText(histCursor === -1 ? draft : recallText(opts.history[histCursor]));
     };
 
     const onKey = (k: Key): void => {
@@ -362,7 +385,7 @@ export function readInput(deps: InputDeps, opts: InputOptions): Promise<InputOut
           return paint();
         }
         if (r.accept !== undefined) {
-          ed = editor.withText(r.accept);
+          ed = editor.withText(recallText(r.accept)); // collapse a big reverse-search hit too (same leak vector)
           overlay = { type: "none" };
           return paint();
         }

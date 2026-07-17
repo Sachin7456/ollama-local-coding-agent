@@ -57,8 +57,8 @@ import type { PermChoice } from "../ui/permissionDialog.ts";
 import { renderEvent, renderEventJson, colorizeTodoLines, toolCallLabel, compactToolLine, renderPlanBox, renderCompactionBox, parseChangeHeaders, renderTurnChanges } from "../ui/render.ts";
 import { renderMarkdown } from "../ui/markdown.ts";
 import { takeCompleteBlocks } from "../ui/streamMarkdown.ts";
-import { latestTodoList } from "../ui/todo.ts";
-import { summarizeToolRun, foldsIntoSummary, isShellTool, isShellSuccess, shellResultSummary } from "../ui/toolSummary.ts";
+import { latestTodoList, windowTodoLines } from "../ui/todo.ts";
+import { summarizeToolRun, foldsIntoSummary, collapsesToReceipt, resultReceipt } from "../ui/toolSummary.ts";
 import { listFiles } from "../ui/fileMentions.ts";
 import { runShell } from "../ui/shellMode.ts";
 import { readInput } from "../ui/inputController.ts";
@@ -85,7 +85,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const SYSTEM_PROMPT = `You are a coding assistant working in a local project directory.
-You have tools: read_file, find_files, grep, write_file, edit_file, multi_edit, and a shell tool.
+You have tools: read_file, find_files, grep, write_file, edit_file, multi_edit, todo_write, and a shell tool.
 
 How to work:
 - To inspect or change anything, CALL a tool — reading, searching, and editing happen only through tools.
@@ -101,7 +101,8 @@ const CRITICAL_RULES = `Most important — every turn:
 - Do NOT say you can, could, or will do something. DO it by calling the tool. "I can read that file" is wrong; calling read_file is right.
 - Never ask the user to read, open, run, or search anything ("please read…", "let me read…", "I'll run…"). You have the tools — emit the tool call yourself now, as JSON like {"name":"read_file","arguments":{"path":"…"}}.
 - Each turn either CALL a tool (one or more) to make progress, OR give your final answer — never neither.
-- For a multi-step task, do ONE step per turn: emit the FIRST tool call now — don't outline a plan or wait for permission.
+- Big multi-step task — 3+ distinct steps, or spanning several files (scaffolding a project, a multi-file feature, a migration)? Your VERY FIRST tool call MUST be todo_write with one item per step; then implement one step per turn, updating todo_write as you go (exactly one item in_progress, finished items completed). Calling todo_write IS how you plan here — it is a tool call, NOT the prose "outline a plan" forbidden next. (Exception: in plan mode, present_plan comes first — build the todo_write checklist only after the plan is approved.)
+- Otherwise do ONE step per turn: emit the FIRST tool call now — don't outline a plan in prose or wait for permission.
 - Give the final answer only when the task is actually done: a 1-2 sentence summary, with no tool call.`;
 
 // CliArgs + parseArgs + applyEnvFlags moved to ./args.ts (so they unit-test without booting main()).
@@ -758,6 +759,16 @@ async function main(): Promise<void> {
       }
       if (!turnActive || askPending) return;
       if (wantsCancel) return; // a cancel key with no abortable work → nothing to queue
+      if (k.name === "tab" && k.shift) {
+        // Shift+Tab mid-turn cycles the permission mode (same as the idle composer does). setMode mutates the
+        // mode in place and decide() reads it live, so the NEXT tool permission check uses the new mode; the running
+        // footer's mode badge refreshes on repaint. (During an ask-dialog askPending is true → the guard above skips
+        // this; Shift+Tab is then a harmless no-op — the dialog owns input. A Shift+Tab in the micro-gap between turns
+        // is likewise dropped; both are benign.)
+        permissions.setMode(cycleMode(permissions.mode));
+        repaintTurnFooter?.();
+        return;
+      }
       if (k.name === "return" || k.name === "enter") {
         const t = qLive.trim();
         qLive = "";
@@ -958,8 +969,10 @@ async function main(): Promise<void> {
           lines.push(...renderSubagentPanel([...agentPanel].map(([label, a]) => ({ label, ...a })), cols(), theme));
         } else {
           // Live task checklist, PINNED above the spinner — each todo_write repaints it here (✓ ticks in place)
-          // instead of spamming the transcript; the final state is committed once when the turn ends.
-          if (liveTodos) lines.push(...colorizeTodoLines(liveTodos, theme));
+          // instead of spamming the transcript; the final state is committed once when the turn ends. WINDOWED to a
+          // few rows: a 20+-item list would push the footer past the viewport, where the in-place erase can't reach
+          // (each repaint then stranded a stale checklist frame into scrollback — the "infinite checklist" flood).
+          if (liveTodos) lines.push(...windowTodoLines(colorizeTodoLines(liveTodos, theme), 8, theme));
           if (livePlan) lines.push(theme.accent("  📋 plan ready — review it at the prompt"));
           // In-flight tools, shown live so you can SEE what's happening — each vanishes when its result commits.
           for (const a of liveActivity) lines.push(theme.dim(`  ⋯ ${a.name}${a.label ? " " + a.label : ""}`));
@@ -1087,12 +1100,13 @@ async function main(): Promise<void> {
           drawFooterSpinner();
           return;
         }
-        // UI-1: a shell command's stdout would flood the transcript — collapse a SUCCESS (exit 0, no timeout) to one
-        // receipt line (`↳ ran <cmd> — N lines`). A FAILED command (non-zero exit / timeout) is NOT collapsed — it
-        // falls through to the full render so the failure stays visible. The model always got the full output.
-        if (isShellTool(e.tool) && e.decision !== "deny" && isShellSuccess(e.content)) {
+        // UI-1: a shell command's stdout or a find_files/grep LIST would flood the transcript — collapse it to one
+        // receipt line (`↳ ran <cmd> — N lines` / `↳ find_files <pat> — 3 files`). A FAILED command (non-zero exit /
+        // timeout) or an Error is NOT collapsed — it falls through to the full render so the failure stays visible. The
+        // model always got the full output.
+        if (collapsesToReceipt(e.tool, e.decision, e.content)) {
           flushToolRun();
-          footer.commit(theme.dim(`↳ ${shellResultSummary(label, e.content)}`) + "\n");
+          footer.commit(theme.dim(`↳ ${resultReceipt(e.tool, label, e.content)}`) + "\n");
           drawFooterSpinner();
           return;
         }
@@ -1114,9 +1128,9 @@ async function main(): Promise<void> {
         return;
       }
       flushToolRun(); // emit any pending "read N files · …" summary before this event's own committed line
-      // UI-1 (non-pinned): collapse a shell SUCCESS to one receipt line; a failure falls through to the full render.
-      if (e.type === "tool_result" && isShellTool(e.tool) && e.decision !== "deny" && isShellSuccess(e.content)) {
-        console.log(theme.dim(`↳ ${shellResultSummary(e.tool, e.content)}`));
+      // UI-1 (non-pinned): collapse a shell SUCCESS / search LIST to one receipt line; a failure falls through to full render.
+      if (e.type === "tool_result" && collapsesToReceipt(e.tool, e.decision, e.content)) {
+        console.log(theme.dim(`↳ ${resultReceipt(e.tool, e.tool, e.content)}`));
         return;
       }
       if (e.type === "tool_result" && e.tool === "present_plan" && !e.content.startsWith("Error")) {
@@ -1174,8 +1188,8 @@ async function main(): Promise<void> {
       // UI-1 (multi-agent): collapse a shell SUCCESS to a receipt line here too — the orchestrator (footer mode) and
       // every scope (plain mode) would otherwise flood with full stdout. A worker in FOOTER mode stays panel-only
       // (handled just below), so it's excluded here. A failure falls through to the full render.
-      if (e.type === "tool_result" && isShellTool(e.tool) && e.decision !== "deny" && isShellSuccess(e.content) && !(footer && isWorker)) {
-        const receipt = theme.dim(`↳ ${isWorker ? scope + " · " : ""}${shellResultSummary(e.tool, e.content)}`);
+      if (e.type === "tool_result" && collapsesToReceipt(e.tool, e.decision, e.content) && !(footer && isWorker)) {
+        const receipt = theme.dim(`↳ ${isWorker ? scope + " · " : ""}${resultReceipt(e.tool, e.tool, e.content)}`);
         if (footer) { footer.commit(receipt + "\n"); drawFooterSpinner(); } else console.log(receipt);
         return;
       }
@@ -2104,7 +2118,8 @@ async function main(): Promise<void> {
           console.log(theme.ok(`plan approved → ${choice} mode — executing the plan…`));
           // Approval IS the go-ahead: immediately send the model back to work (no "type go-ahead" round-trip).
           // Safe recursion: the mode just left "plan", so the approval block can't re-enter. Ask for a checklist so
-          // the pinned live task list appears during execution (plan mode itself couldn't run todo_write).
+          // the pinned live task list appears during execution (in plan mode the model was steered to present_plan,
+          // so it hadn't built a checklist yet — todo_write is read-only, so plan mode would have allowed it).
           return await runAndReport(
             "The plan is approved. FIRST call todo_write with one item per plan step, then implement them one by " +
               "one — updating todo_write (mark the current step in_progress, finished steps completed) as you go.",

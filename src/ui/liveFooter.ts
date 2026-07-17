@@ -43,7 +43,14 @@ export class LiveFooter {
     this.screen.beginSync();
     this.screen.hideCursor();
     this.eraseToTop();
-    this.lines = lines.map((l) => this.fit(l));
+    // HARD CAP: the footer must NEVER be taller than the viewport — eraseToTop moves up with CSI-A, which CLAMPS at
+    // the viewport top, so any overflow row scrolls into scrollback where it can never be erased (each repaint then
+    // strands a full stale frame — the "infinite checklist" flood). Drop lines from the TOP (the bottom rows are the
+    // composer/status — the ones that must stay live). -1 keeps the cursor off the last-row pending-wrap column.
+    let fitted = lines.map((l) => this.fit(l));
+    const maxRows = Math.max(1, this.screen.rows() - 1);
+    while (fitted.length > 1 && this.displayRows(fitted.join("\n")) > maxRows) fitted = fitted.slice(1);
+    this.lines = fitted;
     const content = this.lines.join("\n");
     this.screen.write(content);
     this.height = this.displayRows(content);

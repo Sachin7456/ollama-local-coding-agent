@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { summarizeToolRun, isAggregatableTool, foldsIntoSummary, isShellTool, isShellSuccess, shellResultSummary } from "../src/ui/toolSummary.ts";
+import { summarizeToolRun, isAggregatableTool, foldsIntoSummary, isShellTool, isShellSuccess, shellResultSummary, isSearchTool, searchResultSummary, collapsesToReceipt, resultReceipt } from "../src/ui/toolSummary.ts";
 
 test("isShellSuccess: only exit 0 (no timeout) collapses; a failure/timeout stays visible", () => {
   assert.equal(isShellSuccess("exit code: 0\nhello"), true);
@@ -21,6 +21,53 @@ test("shellResultSummary: receipt counts REAL output only — strips the `exit c
   assert.equal(shellResultSummary("mkdir x", "exit code: 0\n(no output)"), "ran mkdir x — no output");
   assert.equal(shellResultSummary("", "exit code: 0\nx"), "ran command — 1 line"); // empty label fallback
   assert.ok(shellResultSummary("x".repeat(80), "exit code: 0\ny").startsWith("ran " + "x".repeat(59) + "…")); // long cmd truncated
+});
+
+test("isSearchTool: find_files + grep collapse; other tools do not", () => {
+  assert.equal(isSearchTool("find_files"), true);
+  assert.equal(isSearchTool("grep"), true);
+  assert.equal(isSearchTool("bash"), false);
+  assert.equal(isSearchTool("read_file"), false);
+});
+
+test("searchResultSummary: counts the list, keeps the pattern, handles no-match + truncation", () => {
+  // find_files
+  assert.equal(searchResultSummary("find_files", "*fly*", "No files match: *fly*"), "find_files *fly* — no matches");
+  assert.equal(searchResultSummary("find_files", "*.ts", "a.ts\nb.ts\nc.ts"), "find_files *.ts — 3 files");
+  assert.equal(searchResultSummary("find_files", "x", "only.ts"), "find_files x — 1 file");
+  assert.equal(searchResultSummary("find_files", "x", "a\nb\n... (5 more; showing the first 2 — narrow the pattern)"), "find_files x — 2+ files");
+  // grep
+  assert.equal(searchResultSummary("grep", "foo", "No matches for /foo/."), "grep foo — no matches");
+  assert.equal(searchResultSummary("grep", "foo", "f.ts:1: match\nf.ts:2: match"), "grep foo — 2 matches");
+  assert.equal(searchResultSummary("grep", "x", "f:1: hit"), "grep x — 1 match");
+  // grep truncation note (`... (stopped at N matches)`) is not counted as a match → "N+ matches"
+  assert.equal(searchResultSummary("grep", "foo", "a.ts:1: x\nb.ts:2: y\n... (stopped at 200 matches)"), "grep foo — 2+ matches");
+  // QA-#3: a real match on a file literally named `...notes` starts with `...` but is NOT the `... (` note → still counted
+  assert.equal(searchResultSummary("grep", "x", "...notes:1: a\n...notes:2: b"), "grep x — 2 matches");
+  // plain-mode fallback: label === tool → pattern omitted
+  assert.equal(searchResultSummary("find_files", "find_files", "a\nb"), "find_files — 2 files");
+  // a long pattern is truncated
+  assert.ok(searchResultSummary("grep", "y".repeat(60), "f:1: h").startsWith("grep " + "y".repeat(43) + "…"));
+});
+
+test("collapsesToReceipt: shell success + any search result collapse; failures/denials/Errors/reads stay visible", () => {
+  assert.equal(collapsesToReceipt("bash", "allow", "exit code: 0\nx"), true);
+  assert.equal(collapsesToReceipt("bash", "allow", "exit code: 1\nboom"), false); // failed command stays visible
+  assert.equal(collapsesToReceipt("bash", "allow", "Error running bash: nope"), false);
+  assert.equal(collapsesToReceipt("powershell", "deny", "exit code: 0\nx"), false); // denied stays visible
+  assert.equal(collapsesToReceipt("find_files", "allow", "No files match: x"), true); // a no-match still collapses
+  assert.equal(collapsesToReceipt("find_files", "allow", "Error: invalid pattern: x"), false); // a REAL tool error stays visible
+  assert.equal(collapsesToReceipt("grep", "allow", "f:1: hit"), true);
+  assert.equal(collapsesToReceipt("read_file", "allow", "file contents"), false); // not shell/search → renders normally
+  // QA-#1 regression: a VALID result whose first line is a path named `Error.ts` must NOT be mistaken for a tool error
+  // (the error shape is `Error: …` with a colon+space — a filename can't contain it).
+  assert.equal(collapsesToReceipt("find_files", "allow", "Error.ts\nErrorBoundary.tsx"), true);
+  assert.equal(collapsesToReceipt("grep", "allow", "Error:5: a match in a file named Error"), true);
+});
+
+test("resultReceipt: dispatches search → searchResultSummary, shell → shellResultSummary", () => {
+  assert.equal(resultReceipt("grep", "foo", "f:1: a\nf:2: b"), "grep foo — 2 matches");
+  assert.equal(resultReceipt("bash", "ls", "exit code: 0\na\nb"), "ran ls — 2 lines");
 });
 
 test("foldsIntoSummary: plain successes fold; refusals / no-ops / errors do NOT (they keep their own line)", () => {

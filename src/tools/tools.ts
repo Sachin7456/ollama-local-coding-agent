@@ -973,9 +973,11 @@ export const findFilesTool: Tool = {
 export const todoWriteTool: Tool = {
   name: "todo_write",
   description:
-    "Record or update your task checklist for the current work. Pass the FULL list each time. Each item: " +
-    "{ content, status: pending|in_progress|completed, activeForm }. Keep exactly one item in_progress. Use it to " +
-    "plan multi-step work and show progress.",
+    "Plan and track multi-step work — the task checklist shown to the user. Use it PROACTIVELY: whenever a task has " +
+    "3+ distinct steps or spans multiple files, call this FIRST (before doing the work) with the full step list. Pass " +
+    "the FULL list each time (it replaces the previous). Each item: { content, status: pending|in_progress|completed, " +
+    "activeForm }. Keep exactly one item in_progress; mark items completed as you finish. Example — to scaffold a web " +
+    "app: items like 'Create build config', 'Add app entry point', 'Create User model', 'Create user repository', … .",
   readOnly: true,
   parameters: {
     type: "object",

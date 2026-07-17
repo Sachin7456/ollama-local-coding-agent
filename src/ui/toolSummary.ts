@@ -74,6 +74,47 @@ export function shellResultSummary(label: string, content: string): string {
   return `ran ${shown} — ${n === 0 ? "no output" : `${n} line${n === 1 ? "" : "s"}`}`;
 }
 
+const SEARCH_TOOLS = new Set(["find_files", "grep"]);
+/** A file/text search tool whose result LIST would otherwise dump into the transcript. */
+export function isSearchTool(tool: string): boolean {
+  return SEARCH_TOOLS.has(tool);
+}
+
+/** One-line receipt for a find_files/grep result: `find_files <pat> — 3 files` / `grep <pat> — no matches`. The MODEL
+ *  still gets the full list — only the transcript collapses. `label` is the search pattern (footer) or the tool name
+ *  (fallback → omitted). Counts real result lines, ignoring a trailing `… (N more)` / `… (stopped at N)` note. */
+export function searchResultSummary(tool: string, label: string, content: string): string {
+  const c = content.trimStart();
+  const one = tool === "grep" ? "match" : "file";
+  const many = tool === "grep" ? "matches" : "files";
+  const p = (label ?? "").trim();
+  const pat = p && p !== tool ? " " + (p.length > 44 ? p.slice(0, 43) + "…" : p) : "";
+  if (c.startsWith("No files match") || c.startsWith("No matches for")) return `${tool}${pat} — no matches`;
+  const lines = c.split("\n").filter((l) => l.trim() !== "");
+  // a truncation note is `... (N more…)` / `... (stopped at N…)` — require the "... (" so a result line on a file
+  // literally named `...foo` (grep scans hidden FILES) isn't mistaken for the note and dropped from the count
+  const more = (lines[lines.length - 1] ?? "").trimStart().startsWith("... (");
+  const n = more ? Math.max(0, lines.length - 1) : lines.length;
+  return `${tool}${pat} — ${n}${more ? "+" : ""} ${n === 1 && !more ? one : many}`;
+}
+
+/** True when a tool result should collapse to a one-line receipt (shell stdout / a search LIST) instead of dumping the
+ *  full body into the transcript. A denial, an Error, or a failed shell command returns false → the caller keeps it
+ *  visible in full. Unifies the shell + search receipt paths so the render sites gate on one predicate. */
+export function collapsesToReceipt(tool: string, decision: string, content: string): boolean {
+  // Match a REAL tool error precisely (`Error: …`), NOT a valid search result whose first line is a path like
+  // `Error.ts` — a filename can't contain the `: ` that every tool's error message carries.
+  if (decision === "deny" || content.startsWith("Error: ")) return false;
+  if (isShellTool(tool)) return isShellSuccess(content); // a failed command (non-zero exit / timeout) stays visible
+  if (isSearchTool(tool)) return true; //                   any successful find_files/grep result collapses
+  return false;
+}
+
+/** The receipt text for a collapsible result (shell or search), without the leading `↳ `. */
+export function resultReceipt(tool: string, label: string, content: string): string {
+  return isSearchTool(tool) ? searchResultSummary(tool, label, content) : shellResultSummary(label, content);
+}
+
 /**
  * Build the compact summary for a run of tool items (order = first appearance of each category). Non-aggregatable
  * tools are ignored; returns "" when there is nothing to summarize.
